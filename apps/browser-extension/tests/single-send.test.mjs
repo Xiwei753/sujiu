@@ -107,3 +107,13 @@ test("network failures and aborted GenerateContent calls reset compression lock"
   assert.match(networkSource,/Compression.finalizeRun\(\)/);
 });
 
+
+test("a populated composer is never overwritten to generate a summary",()=>{
+  const input={value:"还没发送的草稿"};
+  const messages=[];
+  const ctx={state:{},UI:{findInput:()=>input},InPlaceCompaction:{pending:null},
+    PromptPanel:{status:s=>messages.push(s)}};
+  vm.runInNewContext(source+"\nCompression.run()",ctx);
+  assert.match(messages[0],/草稿/);
+  assert.equal(input.value,"还没发送的草稿");
+});

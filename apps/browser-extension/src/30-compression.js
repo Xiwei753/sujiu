@@ -13,6 +13,10 @@
                 log.ui("Input box not found, cannot run compression");
                 return;
             }
+            if (textarea.value) {
+                PromptPanel.status("输入框仍有草稿，未生成摘要。请先发送或移走草稿。");
+                return;
+            }
             const promptId = Branching.getCurrentPromptId();
             if (!promptId || promptId === "new_chat") {
                 PromptPanel.status("先保存当前聊天，再执行摘要压缩");

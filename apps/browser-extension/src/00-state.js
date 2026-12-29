@@ -28,7 +28,7 @@
             INPUT_SELECTORS: [
                 "ms-autosize-textarea textarea",
                 'textarea[aria-label="Start typing a prompt"]',
-                "textarea"
+                'textarea[formcontrolname="promptText"]'
             ],
             SEND_BUTTON_SELECTORS: [
                 "ms-run-button button",
@@ -55,7 +55,7 @@
         isAppContext: location.pathname.startsWith("/app/"),
         topWindow: unsafeWindow?.top || window
     };
-    const SCRIPT_VERSION = "0.4.16";
+    const SCRIPT_VERSION = "0.4.17";
 
     const state = {
         compressionInProgress: false,

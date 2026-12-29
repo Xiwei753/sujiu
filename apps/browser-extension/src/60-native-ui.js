@@ -177,9 +177,15 @@
         findInput() {
             const docs = UI.getCandidateDocuments();
             for (const doc of docs) {
+                const composer = ComposerTools.findInput(doc);
+                if (composer) return composer;
+                // Never write a summary into an arbitrary textarea or an
+                // invisible transport field when the composer is ambiguous.
+                if (doc.querySelector("ms-prompt-box, .prompt-box-container, ms-prompt-input-wrapper")) continue;
                 for (const selector of Config.UI.INPUT_SELECTORS) {
                     const el = doc.querySelector(selector);
-                    if (el) {
+                    if (el && !el.closest("ms-chat-turn, ms-system-instructions, [aria-hidden=true]") &&
+                        el.getClientRects().length) {
                         log.ui("Input box found via selector", selector);
                         return el;
                     }

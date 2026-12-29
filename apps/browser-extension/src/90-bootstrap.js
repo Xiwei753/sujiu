@@ -28,6 +28,7 @@
         // toolbar selectors; initialize it before any hooks.
         attempt("performance", () => PerformanceTuning.init());
         runtimeInfo.panelInitialized = attempt("panel", () => PromptPanel.mount());
+        runtimeInfo.composerInitialized = attempt("composer", () => ComposerTools.init());
         attempt("events", installTopLevelHandlers);
         runtimeInfo.networkInitialized = attempt("network", () => NetworkMonitor.init());
         if (!env.isAppContext) attempt("toolbar", () => UI.init());

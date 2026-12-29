@@ -15,6 +15,7 @@ function start({ inAppContext = false, networkFails = false } = {}) {
     Config: { TAGS: { UI: "test" } },
     env: { isAppContext: inAppContext },
     PromptPanel: { mount() { calls.push("panel"); } },
+    ComposerTools: { init() { calls.push("composer"); } },
     PerformanceTuning: { init() { calls.push("performance"); } },
     NetworkMonitor: { init() { calls.push("network"); if (networkFails) throw new Error("network failure"); } },
     installTopLevelHandlers() { calls.push("events"); },
@@ -30,6 +31,7 @@ test("UI mounts before network interceptors and survives an interceptor failure"
   assert.ok(result.calls.indexOf("panel") >= 0);
   assert.ok(result.calls.indexOf("panel") < result.calls.indexOf("network"));
   assert.equal(result.info.panelInitialized, true);
+  assert.equal(result.info.composerInitialized, true);
   assert.equal(result.info.networkInitialized, false);
   assert.equal(result.info.errors[0].stage, "network");
   assert.ok(result.calls.includes("toolbar"));
@@ -39,6 +41,7 @@ test("UI mounts before network interceptors and survives an interceptor failure"
 test("panel also mounts in legacy /app routes where native toolbar is skipped", () => {
   const result = start({ inAppContext: true });
   assert.equal(result.info.panelInitialized, true);
+  assert.equal(result.info.composerInitialized, true);
   assert.ok(result.calls.includes("panel"));
   assert.ok(!result.calls.includes("toolbar"));
 });
