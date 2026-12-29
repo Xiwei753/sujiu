@@ -10,7 +10,21 @@
             ? document.getElementById(key) : key?.isConnected ? key : null;
         const activity = "ms-thought-chunk, .thought-panel, ms-agent-activity-steps";
         const answerContent = "ms-text-chunk, ms-code-block, ms-cmark-node, .cmark-node, " +
-            "ms-conversation-markdown, .markdown-content, ms-file-chunk, ms-image-chunk";
+            "ms-conversation-markdown, .markdown-content, ms-file-chunk, ms-image-chunk, " +
+            "ms-audio-chunk, ms-video-chunk";
+
+        function isPlaceholder(turn) {
+            const spacer = turn.querySelector('.virtual-scroll-container > div[style*="height"]:empty');
+            return spacer?.nodeType === 1 && !turn.querySelector(answerContent) && !turn.querySelector(activity);
+        }
+
+        // Google reuses the same summary row for reasoning and real tools.
+        // Check every step. One search or unknown step vetoes the whole trace.
+        function isThoughtStep(step) {
+            const icons = [...step.querySelectorAll(".step-icon")];
+            if (icons.length) return icons.every(icon => icon.textContent?.trim() === "psychology");
+            return Boolean(step.querySelector(".thought-detail-text"));
+        }
 
         function readTurns() {
             const turns = [...document.querySelectorAll("ms-chat-turn")];
@@ -49,9 +63,15 @@
                     }
                     if (CompactionTask.isProtectedMessage(outside)) return "model";
                 }
-                if (turn.querySelector(".tool-summary-row, ms-tool-call, ms-tool-result, " +
+                if (isPlaceholder(turn) ||
+                    turn.querySelector("ms-tool-call, ms-tool-result, " +
                     "ms-function-call-chunk, ms-function-response-chunk, ms-search-grounding, " +
                     "loading-indicator, .loading-indicator-container")?.nodeType === 1) return "unknown";
+                const steps = [...(turn.querySelectorAll?.("ms-agent-activity-steps .step-item") || [])];
+                if (steps.some(step => !isThoughtStep(step))) return "unknown";
+                const rows = [...(turn.querySelectorAll?.(".tool-summary-row") || [])];
+                if (rows.some(row => !steps.includes(row.closest(".step-item")))) return "unknown";
+                if (steps.length) return "thought";
                 const header = turn.querySelector("ms-agent-activity-steps .steps-header");
                 const title = header?.getAttribute?.("aria-label") || header?.textContent || "";
                 if (host || raw === "thought" ||
@@ -539,9 +559,20 @@
             if (olderIndices.length !== plan.olderRounds) {
                 throw new Error("普通对话与压缩记录的轮次边界不一致，已停止删除");
             }
+            let skippedRounds = 0;
             for (const i of olderIndices) {
                 if (pinned.has(i)) continue;
-                for (const turn of [...regular[i].turns].reverse()) {
+                const round = regular[i].turns;
+                if (round.some(isPlaceholder)) {
+                    throw new Error("部分旧消息只加载了占位区域，无法核对 sujiu，请先加载原文");
+                }
+                // Do not turn an unavailable reply menu into a request to
+                // delete just its input. Keep the entire affected exchange.
+                if (round.some(t => getRole(t) !== "thought" && !hasIndependentDeleteMenu(t))) {
+                    skippedRounds++;
+                    continue;
+                }
+                for (const turn of [...round].reverse()) {
                     if (getRole(turn) === "thought" && !hasIndependentDeleteMenu(turn)) {
                         // It may disappear with its parent response; avoid
                         // independently targeting an unclickable thought node.
@@ -584,23 +615,15 @@
             if (targetTurns.some(isProtectedTurn) || targetTurns.some(turn => pairedIds.has(turnKey(turn)))) {
                 throw new Error("保护内容与删除范围发生冲突");
             }
-            if (targetTurns.some(turn => turn.querySelector(
-                '.virtual-scroll-container > div[style*="height"]:empty'
-            ) && !turn.querySelector(answerContent) && getRole(turn) !== "thought")) {
-                throw new Error("部分旧消息只加载了占位区域，无法核对 sujiu，请先加载原文");
-            }
-            const missing = targetTurns.filter(turn => !hasIndependentDeleteMenu(turn));
-            if (missing.length) {
-                const users = missing.filter(t => getRole(t) === "user").length;
-                throw new Error("无法确认 " + users + " 条输入、" + (missing.length - users) +
-                    " 条回复的独立菜单，已停止。请点「检查清理功能」查看识别情况");
+            if (!targetTurns.length && skippedRounds) {
+                throw new Error(skippedRounds + " 轮旧历史均缺少可确认的消息菜单，未删除。请点「检查清理功能」");
             }
             const deletedUserCount = targetTurns.filter(turn => getRole(turn) === "user").length;
-            const deletedOldRounds = olderIndices.filter(i => !pinned.has(i)).length;
+            const deletedOldRounds = olderIndices.filter(i => !pinned.has(i)).length - skippedRounds;
             return {
                 targetIds,
                 protectedIds: protectedTurns.map(turnKey),
-                deletedUserCount, deletedOldRounds, pinnedCount: pinned.size,
+                deletedUserCount, deletedOldRounds, skippedRounds, pinnedCount: pinned.size,
                 protectedSummaryCount: turns.filter(isProtectedTurn).length,
                 skippedThoughts,
                 skippedPrompts: temporary.length - disposablePrompts.length,
@@ -671,6 +694,7 @@
                 return { deleted: false, reason: "目标消息已不在页面" };
             }
             const type = normalizeType(turn);
+            if (isPlaceholder(turn)) return { deleted: false, reason: "原文未加载，无法核对 sujiu" };
             if (type === "unknown") return { deleted: false, reason: "消息类型不明确" };
             const isTask = Boolean(temporaryTaskId(turn));
             if (thoughtOnly && type !== "thought" && !isTask) {
@@ -709,7 +733,7 @@
             if (!match) return { deleted: false, reason: "无法确认原生菜单或唯一的单条删除选项" };
             const { item, panel } = match;
             if (Branching.getCurrentPromptId() !== promptId || liveTurn(id) !== turn ||
-                normalizeType(turn) !== type || (type !== "thought" && isProtectedTurn(turn)) ||
+                isPlaceholder(turn) || normalizeType(turn) !== type || (type !== "thought" && isProtectedTurn(turn)) ||
                 (type === "user" && hasFollowingReply(readTurns(), turn)) ||
                 (type === "model" && pairedArchiveIds(readTurns()).has(id)) ||
                 (turn.contains && !turn.contains(button)) || linkedMenu(button) !== panel ||
@@ -773,6 +797,8 @@
                 "，清理压缩思维链及没有模型回复的临时指令。" +
                 (preview.skippedPrompts ? "另有 " + preview.skippedPrompts +
                     " 条带模型回复或无删除菜单的临时输入会保留。" : "") +
+                (preview.skippedRounds ? "有 " + preview.skippedRounds +
+                    " 轮缺少独立菜单，整轮保留。" : "") +
                 "最近 " + plan.recentRounds + " 轮普通对话会保留。" +
                 "无法识别的历史摘要仍需人工核对。" +
                 (preview.skippedThoughts ? "另有 " + preview.skippedThoughts +
@@ -891,6 +917,7 @@
                     " 次原生 UpdatePrompt 响应，最后状态 " + autosave.status +
                     "。这表示保存请求有成功响应，刷新后可核对实际云端历史。" +
                     (preview.skippedThoughts ? "部分无法独立删除的思考块已保留。" : "") +
+                    (preview.skippedRounds ? "另有 " + preview.skippedRounds + " 轮缺少菜单，整轮保留。" : "") +
                     (skipped ? " 已跳过 " + skipped + " 条。首个原因：" + firstReason : "") +
                     (preview.skippedPrompts ? " 另有 " + preview.skippedPrompts +
                         " 条临时输入未删除，以防连带清除模型摘要。" : "") +
@@ -915,21 +942,26 @@
         function inspectCleanup() {
             const turns = [...document.querySelectorAll("ms-chat-turn")];
             const counts = { user: 0, model: 0, thought: 0, unknown: 0 };
-            let menus = 0, thoughtMenus = 0, activities = 0, marked = 0;
+            let menus = 0, thoughtMenus = 0, activities = 0, marked = 0, placeholders = 0;
+            const missing = { user: 0, model: 0 };
             for (const turn of turns) {
                 const role = normalizeType(turn);
                 counts[role]++;
                 if (isProtectedTurn(turn)) marked++;
+                if (isPlaceholder(turn)) placeholders++;
                 if (turn.querySelector(activity)) activities++;
                 if (nativeTrigger(turn)) {
                     menus++;
                     if (role === "thought") thoughtMenus++;
+                } else if (role === "user" || role === "model") {
+                    missing[role]++;
                 }
             }
             return "页面消息 " + turns.length + "，输入 " + counts.user + "，回复 " + counts.model +
                 "，独立思考 " + counts.thought + "，其他 " + counts.unknown +
                 "。活动块 " + activities + "，消息菜单 " + menus + "，思考菜单 " + thoughtMenus +
-                "，sujiu 保护 " + marked + "。仅检查当前页面，未操作菜单。";
+                "，sujiu 保护 " + marked + "。缺菜单的输入 " + missing.user + "，回复 " + missing.model +
+                "，未加载原文 " + placeholders + "。仅检查当前页面，未操作菜单。";
         }
 
         function cancel() {

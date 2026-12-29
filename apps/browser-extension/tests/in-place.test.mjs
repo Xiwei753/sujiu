@@ -1319,6 +1319,7 @@ function layoutTurn(id, role, { thought = false, mixed = false, tool = false, la
     click() { throw new Error("preflight must not click"); }
   }));
   t.querySelectorAll = selector => {
+    if (selector === ".tool-summary-row" && tool) return [{closest: () => null}];
     if (selector.includes("button")) return controls;
     if (selector.includes("ms-text-chunk") && thought) {
       return [{ closest: () => ({}) }, ...(mixed ? [{ closest: () => null }] : [])];
@@ -1452,4 +1453,87 @@ test("hover-only menus can be discovered before confirmation without a destructi
   await x.compactor.cleanupThoughts();
   assert.equal(x.confirmationCalls,1);
   assert.equal(turns.length,2);
+});
+
+// The December UI uses tool-summary-row for both thoughts and searches.
+// These fixtures describe structure only, without any real chat content.
+function activityTurn(id, descriptors) {
+  const t = layoutTurn(id,"model",{thought:true});
+  const steps = descriptors.map(({ icons, detail }) => ({
+    querySelectorAll(sel) {
+      return sel === ".step-icon" ? icons.map(textContent => ({textContent})) : [];
+    },
+    querySelector(sel) {
+      return detail && sel === ".thought-detail-text" ? {nodeType:1} : null;
+    }
+  }));
+  const find = t.querySelectorAll;
+  t.querySelectorAll = sel => {
+    if (sel === "ms-agent-activity-steps .step-item") return steps;
+    if (sel === ".tool-summary-row") return steps.map(step => ({
+      closest: name => name === ".step-item" ? step : null
+    }));
+    return find(sel);
+  };
+  const one = t.querySelector;
+  t.querySelector = sel => sel.includes(".tool-summary-row") ? {nodeType:1} : one(sel);
+  return t;
+}
+
+test("December summary rows with only psychology icons or thought details are deletable", () => {
+  const turns = [mockTurn("u","user"),
+    activityTurn("collapsed",[{icons:[" psychology "]}]),
+    activityTurn("expanded",[{icons:["psychology"]},{icons:[],detail:true}]),
+    mockTurn("answer","model"),mockTurn("u2","user"),mockTurn("m2","model")];
+  turns[3].textContent="SuJiu archive";
+  const {compactor:c}=context(turns);
+  for (const plan of [c.planThoughtCleanup(),c.planManualCleanup(1)]) {
+    const preview=c.preflightDom(plan);
+    assert.deepEqual(Array.from(preview.targetIds),["collapsed","expanded"]);
+    assert.ok(preview.protectedIds.includes("answer"));
+  }
+});
+
+test("search, mixed steps and unidentified activities cannot be deleted as thoughts", () => {
+  const turns = [mockTurn("u","user"),
+    activityTurn("search",[{icons:["search"],detail:true}]),
+    activityTurn("mixed",[{icons:["psychology"]},{icons:["travel_explore"]}]),
+    activityTurn("two-icons",[{icons:["psychology","search"]}]),
+    activityTurn("unknown",[{icons:[]}]),
+    mockTurn("answer","model")];
+  const {compactor:c}=context(turns);
+  assert.deepEqual(Array.from(c.preflightDom(c.planThoughtCleanup()).targetIds),[]);
+});
+
+test("a missing input or reply menu preserves the entire affected round without shifting recent N", () => {
+  for (const which of [0,2]) {
+    const turns = [mockTurn("u","user"),mockTurn("t","thought"),mockTurn("m","model"),
+      mockTurn("u2","user"),mockTurn("m2","model"),mockTurn("u3","user"),mockTurn("m3","model")];
+    turns[which].querySelector=()=>null;
+    const {compactor:c}=context(turns);
+    const preview=c.preflightDom(c.planManualCleanup(1));
+    assert.equal(preview.deletedOldRounds,1);
+    assert.equal(preview.skippedRounds,1);
+    assert.deepEqual(Array.from(preview.targetIds),["m2","u2"]);
+    assert.deepEqual(Array.from(preview.protectedIds),["u","t","m","u3","m3"]);
+  }
+});
+
+test("no confirmation or clicking when no complete old round has a usable menu", async () => {
+  const turns = [mockTurn("u","user"),mockTurn("m","model"),
+    mockTurn("new-u","user"),mockTurn("new-m","model")];
+  turns[1].querySelector=()=>null;
+  const x=context(turns);
+  await assert.rejects(x.compactor.manualCleanup(),/均缺少可确认的消息菜单/);
+  assert.equal(x.confirmationCalls,0);
+  assert.match(x.compactor.inspectCleanup(),/缺菜单的输入 0，回复 1/);
+});
+
+test("a virtualized thought host with no rendered content is never clicked", () => {
+  const turn = mockTurn("unloaded","thought");
+  const one=turn.querySelector;
+  turn.querySelector=sel=>sel.includes(":empty") ? {nodeType:1} : one(sel);
+  const {compactor:c}=context([turn]);
+  assert.equal(c.preflightDom(c.planThoughtCleanup()).items,0);
+  assert.match(c.inspectCleanup(),/未加载原文 1/);
 });
