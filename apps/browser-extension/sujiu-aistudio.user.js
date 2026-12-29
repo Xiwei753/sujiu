@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Sujiu AI Studio Tools
 // @namespace    https://github.com/Xiwei753/sujiu
-// @version      0.4.14
+// @version      0.4.15
 // @updateURL    https://raw.githubusercontent.com/Xiwei753/sujiu/main/apps/browser-extension/sujiu-aistudio.user.js
 // @downloadURL  https://raw.githubusercontent.com/Xiwei753/sujiu/main/apps/browser-extension/sujiu-aistudio.user.js
 // @description  AI Studio manual context compaction and history cleanup
@@ -13,7 +13,7 @@
 // ==/UserScript==
 (function () {
 "use strict";
-const bootstrapStatus = { version: "0.4.14", phase: "loaded", loadedAt: new Date().toISOString() };
+const bootstrapStatus = { version: "0.4.15", phase: "loaded", loadedAt: new Date().toISOString() };
 window.__SUJIU_AISTUDIO_BOOT__ = bootstrapStatus;
 console.info("[Sujiu AI Studio] injected", bootstrapStatus.version, location.href);
 try {
@@ -75,7 +75,7 @@ const unsafeWindow = window;
         isAppContext: location.pathname.startsWith("/app/"),
         topWindow: unsafeWindow?.top || window
     };
-    const SCRIPT_VERSION = "0.4.14";
+    const SCRIPT_VERSION = "0.4.15";
 
     const state = {
         compressionInProgress: false,
@@ -1647,27 +1647,74 @@ const RoundSplitter = Object.freeze({
         let deleting = false;
         const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
+        // Keep an exact node reference when Google omits the HTML id. Never
+        // use the message index or text as identity after another deletion.
+        const turnKey = turn => turn.id || turn;
+        const liveTurn = key => typeof key === "string"
+            ? document.getElementById(key) : key?.isConnected ? key : null;
+        const activity = "ms-thought-chunk, .thought-panel, ms-agent-activity-steps";
+        const answerContent = "ms-text-chunk, ms-code-block, ms-cmark-node, .cmark-node, " +
+            "ms-conversation-markdown, .markdown-content, ms-file-chunk, ms-image-chunk";
+
+        function readTurns() {
+            const turns = [...document.querySelectorAll("ms-chat-turn")];
+            if (!turns.length) throw new Error("未识别到聊天消息，请等页面加载完成后重试");
+            if (new Set(turns.map(turnKey)).size !== turns.length ||
+                turns.some(turn => turn.id && liveTurn(turn.id) !== turn)) {
+                throw new Error("页面消息 ID 重复或已失效，已停止清理");
+            }
+            return turns;
+        }
+
         function normalizeType(turn) {
             const container = turn.querySelector(".chat-turn-container");
-            if (container?.classList?.contains("user")) return "user";
-            if (turn.classList?.contains("thought-activity-host")) return "thought";
-            if (turn.querySelector("ms-thought-chunk, .thought-panel") &&
-                !turn.querySelector(".turn-content ms-text-chunk, .turn-content ms-code-block, .turn-content .cmark-node")) {
-                return "thought";
-            }
             const raw = (turn.getAttribute("data-turn-type") ||
                 turn.getAttribute("data-turn-role") ||
-                turn.dataset?.turnType || turn.dataset?.turnRole || "").toLowerCase();
-            if (raw === "user" || raw === "prompt") return "user";
-            if (raw === "thought") return "thought";
+                turn.dataset?.turnType || turn.dataset?.turnRole ||
+                container?.getAttribute?.("data-turn-role") || "").toLowerCase();
+            if (raw === "user" || raw === "prompt" || container?.classList?.contains("user") ||
+                turn.querySelector('[data-turn-role="user" i], .user-chunk')?.nodeType === 1) return "user";
+            if (["tool", "search", "error", "function"].includes(raw)) return "unknown";
+            const host = turn.classList?.contains("thought-activity-host");
+            if (host || raw === "thought" || turn.querySelector(activity)) {
+                // The expanded trace can itself render Markdown. Only content
+                // outside that trace is evidence of a co-located answer.
+                const hasAnswer = [...(turn.querySelectorAll?.(answerContent) || [])]
+                    .some(node => !node.closest(activity));
+                if (hasAnswer) return "model";
+                // A folded answer may no longer have a text-chunk wrapper.
+                // Keep any sujiu outside the thought block itself.
+                if (turn.ownerDocument && CompactionTask.isProtectedMessage(turn.textContent)) {
+                    const walker = turn.ownerDocument.createTreeWalker(turn, NodeFilter.SHOW_TEXT);
+                    let outside = "";
+                    while (walker.nextNode()) {
+                        const text = walker.currentNode;
+                        if (!text.parentElement?.closest(activity)) outside += text.data;
+                    }
+                    if (CompactionTask.isProtectedMessage(outside)) return "model";
+                }
+                if (turn.querySelector(".tool-summary-row, ms-tool-call, ms-tool-result, " +
+                    "ms-function-call-chunk, ms-function-response-chunk, ms-search-grounding, " +
+                    "loading-indicator, .loading-indicator-container")?.nodeType === 1) return "unknown";
+                const header = turn.querySelector("ms-agent-activity-steps .steps-header");
+                const title = header?.getAttribute?.("aria-label") || header?.textContent || "";
+                if (host || raw === "thought" ||
+                    /(?:\bthoughts?\b|\bthinking\b|思考|思维链)/i.test(title) ||
+                    turn.querySelector("ms-thought-chunk, .thought-panel, " +
+                        "ms-agent-activity-steps .thought-detail-text, ms-agent-activity-steps .thought-step")) {
+                    return "thought";
+                }
+                // A generic agent activity can also be a tool or search log.
+                return "unknown";
+            }
             if (raw === "model" || raw === "text" || raw === "response") return "model";
             if (container?.classList?.contains("model") ||
                 container?.classList?.contains("render") ||
-                turn.querySelector(".turn-content, .virtual-scroll-container")) return "model";
+                turn.querySelector('.turn-content, .virtual-scroll-container, [data-turn-role="model" i]')) return "model";
             return "unknown";
         }
 
-        // Explicit user/model markers alone decide protection.
+        // Explicit protection is independent of round-level archive guards.
         function isProtectedTurn(turn) {
             const role = normalizeType(turn);
             // Scope-tagged USER messages are the plugin's own temporary
@@ -1709,7 +1756,7 @@ const RoundSplitter = Object.freeze({
                     const candidate = turns[next];
                     const type = normalizeType(candidate);
                     if (type === "user") break;
-                    if (type === "model") replies.push(candidate);
+                    if (type !== "thought") replies.push(candidate);
                 }
                 // Any MODEL response following the explicit script task is
                 // potentially a precious summary, even when its marker was
@@ -1721,7 +1768,7 @@ const RoundSplitter = Object.freeze({
 
         function pairedArchiveIds(turns) {
             return new Set(temporaryTasks(turns)
-                .flatMap(task => task.replies.map(reply => reply.id)));
+                .flatMap(task => task.replies.map(turnKey)));
         }
 
         function safeDisposablePrompts(turns) {
@@ -1821,10 +1868,53 @@ const RoundSplitter = Object.freeze({
             }
         }
 
+        const actionArea = "ms-chat-turn-options, .turn-footer, .turn-header, .actions-container, .hover-or-edit";
+        function nativeTrigger(turn) {
+            // Only consider controls owned by this message. A code block,
+            // attachment or tool result can have its own overflow menu.
+            const selector = "ms-chat-turn-options button, button, [role=button], " +
+                "ms-chat-turn-options [aria-haspopup=menu]";
+            const controls = turn.querySelectorAll ? [...turn.querySelectorAll(selector)]
+                : [turn.querySelector(selector)].filter(Boolean);
+            const fallback = [];
+            const named = controls.filter(button => {
+                if (!button.closest) return true;
+                if (button.closest("ms-chat-turn") !== turn ||
+                    button.closest("ms-code-block, ms-file-chunk, ms-tool-call, .tool-summary-row, " +
+                        "ms-text-chunk, .markdown-content, ms-image-chunk, .thought-detail-text")) return false;
+                const label = button.getAttribute("aria-label") || button.title || "";
+                const icon = button.getAttribute("iconname") ||
+                    button.querySelector("[fonticon]")?.getAttribute("fonticon") ||
+                    button.querySelector("mat-icon, .ms-button-icon-symbol, .material-symbols-outlined")?.textContent;
+                if (button.closest(actionArea) &&
+                    button.matches(".mat-mdc-menu-trigger, .mat-menu-trigger, [aria-haspopup=menu], [popovertarget]")) {
+                    fallback.push(button);
+                }
+                return /^(?:(?:open|more|view more|show more) (?:options|actions)|更多操作|更多选项|更多選項|更多)$/i.test(label.trim()) ||
+                    /^more_(?:vert|horiz)$/.test((icon || button.textContent || "").trim());
+            });
+            const candidates = named.length ? named : fallback;
+            if (candidates.length !== 1) return null;
+            const [button] = candidates;
+            return button.disabled || button.getAttribute?.("aria-disabled") === "true" ? null : button;
+        }
+
+        // Some layouts only mount controls while the turn is hovered.
+        // Request rendering without clicking or scrolling to a different turn.
+        async function revealMenus(turns) {
+            const missing = turns.filter(turn => turn.dispatchEvent && !nativeTrigger(turn));
+            if (!missing.length) return;
+            for (const turn of missing) {
+                const target = turn.querySelector(".chat-turn-container") || turn;
+                target.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
+                turn.dispatchEvent(new MouseEvent("mouseenter"));
+                if (target !== turn) target.dispatchEvent(new MouseEvent("mouseenter"));
+            }
+            await sleep(80);
+        }
+
         function hasIndependentDeleteMenu(turn) {
-            return Boolean(turn.querySelector(
-                "ms-chat-turn-options button, ms-chat-turn-options span.ms-button-icon-symbol"
-            ));
+            return Boolean(nativeTrigger(turn));
         }
 
         // Use every rendered native turn, including thought blocks. An
@@ -1834,6 +1924,10 @@ const RoundSplitter = Object.freeze({
             for (const turn of turns) {
                 const type = normalizeType(turn);
                 if (type === "unknown") {
+                    // A tool between input and answer must not split one
+                    // exchange into two rounds or detach its protection.
+                    const previous = groups.at(-1);
+                    if (previous?.kind === "round" && !previous.hasModel) continue;
                     groups.push({ turns: [turn], hasModel: false, kind: "opaque" });
                     continue;
                 }
@@ -1908,7 +2002,7 @@ const RoundSplitter = Object.freeze({
             if (!Number.isSafeInteger(keepRounds) || keepRounds < 1 || keepRounds > 100) {
                 throw new Error("保留轮数必须是 1 到 100 的整数");
             }
-            const turns = [...document.querySelectorAll("ms-chat-turn")];
+            const turns = readTurns();
             const groups = collectGroups(turns);
             const regular = groups.filter(group =>
                 group.kind !== "memory" && group.kind !== "opaque");
@@ -1919,8 +2013,8 @@ const RoundSplitter = Object.freeze({
                 isArchiveGroup(group) ? [index] : []);
             const chatIndices = regular.flatMap((group, index) =>
                 isArchiveGroup(group) ? [] : [index]);
-            const hasOldArchiveThoughts = archiveIndices.some(index =>
-                regular[index].turns.some(turn =>
+            const hasOldArchiveThoughts = groups.some(group =>
+                (group.kind === "memory" || isArchiveGroup(group)) && group.turns.some(turn =>
                     normalizeType(turn) === "thought" && hasIndependentDeleteMenu(turn)));
             const hasTemporaryTasks = safeDisposablePrompts(turns).length > 0;
             if (chatIndices.length <= keepRounds &&
@@ -1939,7 +2033,7 @@ const RoundSplitter = Object.freeze({
                 pinnedOlderRounds, pinnedMemoryTexts: [], legacy: false,
                 // UI may virtualize or reorder chat nodes; never delete a
                 // stale selection after the page has changed.
-                domIds: turns.map(turn => turn.id)
+                domIds: turns.map(turnKey)
             };
             return plan;
         }
@@ -1960,10 +2054,10 @@ const RoundSplitter = Object.freeze({
             if (!promptId || promptId === "new_chat") {
                 throw new Error("请先保存当前聊天");
             }
-            const turns = [...document.querySelectorAll("ms-chat-turn")];
+            const turns = readTurns();
             return {
                 thoughtOnly: true, manual: true, promptId,
-                domIds: turns.map(turn => turn.id)
+                domIds: turns.map(turnKey)
             };
         }
 
@@ -1999,13 +2093,13 @@ const RoundSplitter = Object.freeze({
         }
 
         function preflightDom(plan, savedInventory = null) {
-            const turns = [...document.querySelectorAll("ms-chat-turn")];
+            const turns = readTurns();
             // Thinking cleanup is independent of the dialogue structure:
             // tool calls, search results and failed replies are preserved.
             if (plan.thoughtOnly) {
                 if (turns.length !== plan.domIds.length ||
                     turns.some((turn, index) =>
-                        !turn.id || turn.id !== plan.domIds[index])) {
+                        turnKey(turn) !== plan.domIds[index])) {
                     throw new Error("网页聊天节点在准备期间发生变化，请重新点击清理");
                 }
                 // The Google saved transcript and rendered UI expose
@@ -2023,7 +2117,7 @@ const RoundSplitter = Object.freeze({
                 // Delete standalone Thinking and only truly orphaned
                 // plugin USER requests. A paired MODEL is never targeted.
                 deletable.push(...disposablePrompts);
-                const targetIds = deletable.map(turn => turn.id);
+                const targetIds = deletable.map(turnKey);
                 if (targetIds.some(id => !id) ||
                     new Set(targetIds).size !== targetIds.length) {
                     throw new Error("待清理思维链缺少稳定 ID，已停止");
@@ -2031,8 +2125,8 @@ const RoundSplitter = Object.freeze({
                 const targets = new Set(targetIds);
                 return {
                     thoughtOnly: true, targetIds,
-                    protectedIds: turns.filter(turn => !targets.has(turn.id))
-                        .map(turn => turn.id),
+                    protectedIds: turns.filter(turn => !targets.has(turnKey(turn)))
+                        .map(turnKey),
                     protectedSummaryCount: turns.filter(isProtectedTurn).length,
                     skippedThoughts,
                     skippedPrompts: temporary.length - disposablePrompts.length,
@@ -2056,7 +2150,7 @@ const RoundSplitter = Object.freeze({
                     actual + "，预期 " + plan.totalRounds + "），请重新操作");
             }
             if (plan.manual && (turns.length !== plan.domIds.length ||
-                turns.some((turn, index) => !turn.id || turn.id !== plan.domIds[index]))) {
+                turns.some((turn, index) => turnKey(turn) !== plan.domIds[index]))) {
                 throw new Error("网页聊天节点在准备期间发生变化，请重新点击清理");
             }
             const getRole = turn => normalizeType(turn);
@@ -2092,12 +2186,10 @@ const RoundSplitter = Object.freeze({
             for (const i of olderIndices) {
                 if (pinned.has(i)) continue;
                 for (const turn of [...regular[i].turns].reverse()) {
-                    if (getRole(turn) === "thought" && !turn.querySelector(
-                        "ms-chat-turn-options button, ms-chat-turn-options span.ms-button-icon-symbol"
-                    )) {
+                    if (getRole(turn) === "thought" && !hasIndependentDeleteMenu(turn)) {
                         // It may disappear with its parent response; avoid
                         // independently targeting an unclickable thought node.
-                        ignoredOldThoughts.add(turn.id);
+                        ignoredOldThoughts.add(turnKey(turn));
                     } else {
                         targetTurns.push(turn);
                     }
@@ -2125,26 +2217,33 @@ const RoundSplitter = Object.freeze({
             const disposablePrompts = safeDisposablePrompts(turns);
             // Remove thinking first, then temporary auto-generated prompts.
             targetTurns.push(...disposablePrompts);
-            const targetIds = targetTurns.map(turn => turn.id);
+            const targetIds = targetTurns.map(turnKey);
             if (targetIds.some(id => !id) || new Set(targetIds).size !== targetIds.length) {
                 throw new Error("待删除消息缺少稳定 ID，拒绝执行");
             }
             const targetSet = new Set(targetIds);
             const protectedTurns = turns.filter(turn =>
-                !targetSet.has(turn.id) && !ignoredOldThoughts.has(turn.id));
-            if (protectedTurns.some(turn => !turn.id || targetSet.has(turn.id))) {
+                !targetSet.has(turnKey(turn)) && !ignoredOldThoughts.has(turnKey(turn)));
+            const pairedIds = pairedArchiveIds(turns);
+            if (targetTurns.some(isProtectedTurn) || targetTurns.some(turn => pairedIds.has(turnKey(turn)))) {
                 throw new Error("保护内容与删除范围发生冲突");
             }
-            if (targetTurns.some(turn => !turn.querySelector(
-                "ms-chat-turn-options button, ms-chat-turn-options span.ms-button-icon-symbol"
-            ))) {
-                throw new Error("待删除消息缺少独立的原生删除操作，拒绝执行");
+            if (targetTurns.some(turn => turn.querySelector(
+                '.virtual-scroll-container > div[style*="height"]:empty'
+            ) && !turn.querySelector(answerContent) && getRole(turn) !== "thought")) {
+                throw new Error("部分旧消息只加载了占位区域，无法核对 sujiu，请先加载原文");
+            }
+            const missing = targetTurns.filter(turn => !hasIndependentDeleteMenu(turn));
+            if (missing.length) {
+                const users = missing.filter(t => getRole(t) === "user").length;
+                throw new Error("无法确认 " + users + " 条输入、" + (missing.length - users) +
+                    " 条回复的独立菜单，已停止。请点「检查清理功能」查看识别情况");
             }
             const deletedUserCount = targetTurns.filter(turn => getRole(turn) === "user").length;
             const deletedOldRounds = olderIndices.filter(i => !pinned.has(i)).length;
             return {
                 targetIds,
-                protectedIds: protectedTurns.map(turn => turn.id),
+                protectedIds: protectedTurns.map(turnKey),
                 deletedUserCount, deletedOldRounds, pinnedCount: pinned.size,
                 protectedSummaryCount: turns.filter(isProtectedTurn).length,
                 skippedThoughts,
@@ -2153,55 +2252,70 @@ const RoundSplitter = Object.freeze({
             };
         }
 
-        async function findNativeDeleteItem(trigger) {
-            // Angular's menu panels live in a global overlay. Selecting the
-            // first visible "Delete" anywhere can delete an unrelated MODEL
-            // turn. Only act on the panel controlled by this exact trigger.
-            for (let attempt = 0; attempt < 12; attempt++) {
-                const menuId = trigger?.getAttribute?.("aria-controls");
-                const expanded = trigger?.getAttribute?.("aria-expanded");
-                if (!menuId || expanded !== "true") {
-                    await sleep(80);
-                    continue;
-                }
+        function linkedMenu(trigger) {
+            const expanded = trigger?.getAttribute?.("aria-expanded");
+            if (expanded === "false" || trigger?.isConnected === false) return null;
+            const menuId = trigger?.getAttribute?.("aria-controls") ||
+                trigger?.getAttribute?.("aria-owns") || trigger?.getAttribute?.("popovertarget");
+            if (menuId && !/\s/.test(menuId)) {
                 const panel = document.getElementById(menuId);
-                if (!panel || !panel.isConnected ||
-                    panel.getAttribute?.("aria-hidden") === "true") {
-                    await sleep(80);
-                    continue;
+                if (!panel?.isConnected || panel.hidden || panel.getAttribute?.("aria-hidden") === "true") return null;
+                if (expanded === "true" || (panel.hasAttribute?.("popover") && panel.matches(":popover-open")) ||
+                    (expanded == null && panel.matches?.('[role="menu"]') && panel.getClientRects().length)) return panel;
+            }
+            if (!menuId && expanded === "true" && trigger.id &&
+                document.getElementById(trigger.id) === trigger) {
+                const owned = [...document.querySelectorAll('[role="menu"][aria-labelledby]')]
+                    .filter(panel => panel.getAttribute("aria-labelledby") === trigger.id &&
+                        panel.getAttribute("aria-hidden") !== "true" && panel.getClientRects().length);
+                if (owned.length === 1) return owned[0];
+            }
+            return null;
+        }
+
+        async function findNativeDeleteItem(trigger) {
+            // Never pick a global overlay by recency or position.
+            for (let attempt = 0; attempt < 15; attempt++) {
+                const panel = linkedMenu(trigger);
+                if (panel) {
+                    const items = [...panel.querySelectorAll('[role="menuitem"], button, .mat-mdc-menu-item')];
+                    const matched = items.filter(item => {
+                        if (item.disabled || item.hidden || item.getAttribute?.("aria-disabled") === "true" ||
+                            item.getAttribute?.("aria-hidden") === "true") return false;
+                        const icon = item.querySelector?.("mat-icon, .ms-button-icon-symbol, " +
+                            ".material-symbols-outlined, [data-mat-icon-name], [fonticon]");
+                        const label = (item.getAttribute?.("aria-label") || item.textContent || "")
+                            .replace(/^\s*(?:delete(?:_outline|_forever)?|trash)\s*(?=delete|remove|删除|移除|刪除)/i, "").trim();
+                        if (!label) return /^(delete|delete_outline|trash)$/i.test(
+                            icon?.getAttribute?.("fonticon") || icon?.textContent?.trim() || "");
+                        return /^(?:(?:delete|remove)(?: (?:this )?(?:message|turn|response|prompt|thoughts?))?|delete_outline|trash|(?:删除|移除|刪除)(?:此条|这条|此|该|這則)?(?:消息|訊息|回复|回覆|思考)?)$/i.test(label);
+                    });
+                    if (matched.length === 1) return { item: matched[0], panel };
+                    if (matched.length > 1) return null;
                 }
-                const items = [...panel.querySelectorAll(
-                    ".mat-mdc-menu-content button, [role=menuitem], button"
-                )];
-                const matched = items.filter(item => {
-                    if (item.disabled ||
-                        item.getAttribute?.("aria-disabled") === "true") return false;
-                    const icon = item.querySelector?.(
-                        "mat-icon, .material-symbols-outlined, [data-mat-icon-name]"
-                    );
-                    const label = [
-                        item.getAttribute?.("aria-label"),
-                        icon?.getAttribute?.("fonticon"),
-                        icon?.getAttribute?.("data-mat-icon-name"),
-                        icon?.textContent,
-                        item.textContent
-                    ].filter(Boolean).join(" ").toLowerCase();
-                    return /(?:delete|trash|删除|移除)/i.test(label);
-                });
-                // Ambiguous or stale menus are unsafe for destructive clicks.
-                if (matched.length === 1) return matched[0];
-                if (matched.length > 1) return null;
                 await sleep(80);
             }
             return null;
         }
 
+        function hasFollowingReply(turns, turn) {
+            const index = turns.indexOf(turn);
+            if (index < 0) return true;
+            for (let i = index + 1; i < turns.length; i++) {
+                const role = normalizeType(turns[i]);
+                if (role === "user") return false;
+                if (role !== "thought") return true;
+            }
+            return false;
+        }
+
         async function deleteOne(id, thoughtOnly = false) {
-            const turn = document.getElementById(id);
+            const turn = liveTurn(id);
             if (!turn || !turn.isConnected) {
                 return { deleted: false, reason: "目标消息已不在页面" };
             }
             const type = normalizeType(turn);
+            if (type === "unknown") return { deleted: false, reason: "消息类型不明确" };
             const isTask = Boolean(temporaryTaskId(turn));
             if (thoughtOnly && type !== "thought" && !isTask) {
                 return { deleted: false, reason: "目标已变为其他消息类型" };
@@ -2210,36 +2324,45 @@ const RoundSplitter = Object.freeze({
             if (type !== "thought" && isProtectedTurn(turn)) {
                 return { deleted: false, reason: "消息包含 sujiu 保护标记" };
             }
-            const liveTurns = [...document.querySelectorAll("ms-chat-turn")];
+            const liveTurns = readTurns();
             const archiveIds = pairedArchiveIds(liveTurns);
             if (type === "model" && archiveIds.has(id)) {
                 return { deleted: false, reason: "该模型回复属于插件压缩结果" };
             }
             if (isTask && temporaryTasks(liveTurns).some(task =>
-                task.prompt.id === id && task.replies.length > 0)) {
+                turnKey(task.prompt) === id && task.replies.length > 0)) {
                 return { deleted: false,
                     reason: "原生删除该指令可能连带删除模型摘要，暂时保留" };
             }
-            // Select the native trigger button, not its inner icon. Clicking
-            // a stale icon can activate the wrong floating menu.
-            const button = turn.querySelector("ms-chat-turn-options button.mat-mdc-menu-trigger") ||
-                turn.querySelector("ms-chat-turn-options button");
+            // An old USER can become adjacent to a standalone summary after
+            // its own MODEL has gone. Never ask Google to cascade into it.
+            if (type === "user" && hasFollowingReply(liveTurns, turn)) {
+                return { deleted: false, reason: "输入后仍有记录，避免连带删除" };
+            }
+            const promptId = Branching.getCurrentPromptId();
+            let button = nativeTrigger(turn);
             if (!button) {
+                await revealMenus([turn]);
+                button = nativeTrigger(turn);
+            }
+            if (!button || !turn.isConnected || liveTurn(id) !== turn) {
                 return { deleted: false, reason: "没有独立删除菜单" };
             }
             button.click();
-            const item = await findNativeDeleteItem(button);
-            if (!item) {
-                return { deleted: false, reason: "原生菜单没有删除选项" };
+            const match = await findNativeDeleteItem(button);
+            if (!match) return { deleted: false, reason: "无法确认原生菜单或唯一的单条删除选项" };
+            const { item, panel } = match;
+            if (Branching.getCurrentPromptId() !== promptId || liveTurn(id) !== turn ||
+                normalizeType(turn) !== type || (type !== "thought" && isProtectedTurn(turn)) ||
+                (type === "user" && hasFollowingReply(readTurns(), turn)) ||
+                (type === "model" && pairedArchiveIds(readTurns()).has(id)) ||
+                (turn.contains && !turn.contains(button)) || linkedMenu(button) !== panel ||
+                (panel.contains && !panel.contains(item))) {
+                return { deleted: false, reason: "菜单打开后消息或操作目标已变化" };
             }
-            item.focus?.();
-            item.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true }));
-            item.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true }));
-            item.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, cancelable: true }));
-            item.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, cancelable: true }));
             item.click();
             for (let i = 0; i < 100; i++) {
-                if (!document.getElementById(id)) return { deleted: true };
+                if (!liveTurn(id)) return { deleted: true };
                 await sleep(100);
             }
             return { deleted: false, reason: "原生删除后消息尚未消失" };
@@ -2275,6 +2398,9 @@ const RoundSplitter = Object.freeze({
                 log.ui("Cloud archive baseline unavailable; continuing with " +
                     "native DOM protections", String(error?.message || error));
             }
+            if (Branching.getCurrentPromptId() !== plan.promptId) throw new Error("会话已切换");
+            await revealMenus(readTurns());
+            if (Branching.getCurrentPromptId() !== plan.promptId) throw new Error("会话已切换");
             const preview = preflightDom(plan);
             const prompt = plan.thoughtOnly
                 ? "清理全部思维链：准备删除 " + preview.items +
@@ -2298,10 +2424,14 @@ const RoundSplitter = Object.freeze({
                 "删除操作使用 AI Studio 原生消息菜单，Google 会自行自动保存。全部删除后统一等待保存响应。该操作不可撤销，继续？";
             if (!preview.items) {
                 PromptPanel.status(plan.thoughtOnly ?
-                    "没有可独立删除的思维链或孤立临时指令；带模型摘要的临时输入安全保留。" :
+                    (preview.skippedThoughts ? "识别到 " + preview.skippedThoughts +
+                        " 个独立思考块，但未找到可确认的消息菜单。" : "未识别到独立思考块，混合正文或工具的记录会保留。") +
+                        "可点「检查清理功能」查看详情。" :
                     "没有可删除的旧对话或独立思考块。带保护标识的消息均已保留。");
                 return;
             }
+            const originals = new Map(readTurns().map(turn =>
+                [turnKey(turn), { turn, role: normalizeType(turn) }]));
             if (!confirm(prompt)) return;
             let processed = 0;
             const saveBaseline = SaveMonitor.attempts;
@@ -2309,9 +2439,15 @@ const RoundSplitter = Object.freeze({
             try {
                 const protectedSet = new Set(preview.protectedIds);
                 let skipped = 0;
+                let firstReason = "";
                 for (const id of preview.targetIds) {
                     if (Branching.getCurrentPromptId() !== plan.promptId) {
                         throw new Error("清理过程中会话已经切换");
+                    }
+                    const original = originals.get(id);
+                    const current = liveTurn(id);
+                    if (current && (original?.turn !== current || normalizeType(current) !== original.role)) {
+                        throw new Error("消息节点或类型发生变化，已停止清理");
                     }
                     const attemptStartedAt = Date.now();
                     let result;
@@ -2326,16 +2462,16 @@ const RoundSplitter = Object.freeze({
                         lastDeletionStartedAt = attemptStartedAt;
                     } else {
                         skipped++;
-                        log.ui("Skipping undeletable native turn", id,
+                        firstReason ||= result?.reason || "无法确认删除";
+                        log.ui("Skipping undeletable native turn",
                             result?.reason || "unknown");
                     }
                     // An Angular cascading delete may remove the summary
                     // alongside its temporary user prompt. Stop immediately
                     // if that happens, instead of deleting the rest blindly.
                     for (const protectedId of protectedSet) {
-                        if (!document.getElementById(protectedId)) {
-                            throw new Error("原生删除联动影响了受保护消息 " +
-                                protectedId + "，已立即停止。请刷新并核对摘要");
+                        if (liveTurn(protectedId) !== originals.get(protectedId)?.turn) {
+                            throw new Error("受保护消息已消失或被替换，已停止清理，请核对摘要");
                         }
                     }
                     PromptPanel.status("批量清理中：" + processed + " 条已删除，" +
@@ -2346,7 +2482,7 @@ const RoundSplitter = Object.freeze({
                 // automatically. Observe one quiet period after the batch.
                 if (!processed) {
                     PromptPanel.status("没有成功删除的消息，跳过 " + skipped +
-                        " 项；所有模型摘要均已保留。");
+                        " 项。首个原因：" + firstReason);
                     return;
                 }
                 // Once the staged synthetic USER prompt has been removed,
@@ -2399,7 +2535,7 @@ const RoundSplitter = Object.freeze({
                     " 次原生 UpdatePrompt 响应，最后状态 " + autosave.status +
                     "。这表示保存请求有成功响应，刷新后可核对实际云端历史。" +
                     (preview.skippedThoughts ? "部分无法独立删除的思考块已保留。" : "") +
-                    (skipped ? " 已跳过 " + skipped + " 条不可删除的目标。" : "") +
+                    (skipped ? " 已跳过 " + skipped + " 条。首个原因：" + firstReason : "") +
                     (preview.skippedPrompts ? " 另有 " + preview.skippedPrompts +
                         " 条临时输入未删除，以防连带清除模型摘要。" : "") +
                     verificationNotice);
@@ -2420,6 +2556,26 @@ const RoundSplitter = Object.freeze({
             }
         }
 
+        function inspectCleanup() {
+            const turns = [...document.querySelectorAll("ms-chat-turn")];
+            const counts = { user: 0, model: 0, thought: 0, unknown: 0 };
+            let menus = 0, thoughtMenus = 0, activities = 0, marked = 0;
+            for (const turn of turns) {
+                const role = normalizeType(turn);
+                counts[role]++;
+                if (isProtectedTurn(turn)) marked++;
+                if (turn.querySelector(activity)) activities++;
+                if (nativeTrigger(turn)) {
+                    menus++;
+                    if (role === "thought") thoughtMenus++;
+                }
+            }
+            return "页面消息 " + turns.length + "，输入 " + counts.user + "，回复 " + counts.model +
+                "，独立思考 " + counts.thought + "，其他 " + counts.unknown +
+                "。活动块 " + activities + "，消息菜单 " + menus + "，思考菜单 " + thoughtMenus +
+                "，sujiu 保护 " + marked + "。仅检查当前页面，未操作菜单。";
+        }
+
         function cancel() {
             if (deleting) return;
             pending = null;
@@ -2429,7 +2585,7 @@ const RoundSplitter = Object.freeze({
 
         return Object.freeze({
             stage, commit, manualCleanup, planManualCleanup,
-            cleanupThoughts, planThoughtCleanup, cancel,
+            cleanupThoughts, planThoughtCleanup, inspectCleanup, cancel,
             collectGroups, preflightDom, archiveInventory,
             verifyArchiveInventory, verifyProtectedMessages,
             get pending() { return pending; }
@@ -2923,6 +3079,7 @@ const PromptPanel = (() => {
         line(action("读取已完成摘要", "recover-summary"), action("停止插件监听", "stop-tracking")),
         line(action("直接清理旧历史", "cleanup-history")),
         line(action("清理全部思维链", "cleanup-thoughts")),
+        line(action("检查清理功能", "inspect-cleanup")),
         make("p", { className: "hint", text: "保护消息只需在正文写 sujiu 五个字母（不区分大小写）。模型压缩摘要也会带 sujiu。思维链仍可单独清理。" }),
         make("p", { className: "hint", text: "素酒自动发送的 SUJIU_SCOPE_V2 是临时任务。任务没有模型回复时可以清理；已有模型摘要的任务暂时保留，避免 Google 原生删除连带误删模型摘要。清理旧历史按最近完整轮数计算。" }),
         make("div", { id: "inplace-review", hidden: true }, [
@@ -3125,6 +3282,7 @@ const PromptPanel = (() => {
         }
         if (action === "recover-summary") await Compression.recover();
         if (action === "stop-tracking") Compression.stopTracking();
+        if (action === "inspect-cleanup") status(InPlaceCompaction.inspectCleanup());
         if (action === "cleanup-history") {
           try { await InPlaceCompaction.manualCleanup(); }
           catch (error) {

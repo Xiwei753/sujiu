@@ -70,7 +70,7 @@ test("duplicate recent content in native request metadata is not altered", () =>
 
 test("both XHR and fetch validate the full request but send the original bytes", () => {
   assert.equal((network.match(/RequestScope\.prepare\(/g)||[]).length,2);
-  assert.match(network, /const response = await originalFetch\(input, init\)/);
+  assert.match(network, /let response;\s*try \{\s*response = await originalFetch\(input, init\)/);
   assert.match(network, /return originalSend\.apply\(this, arguments\)/);
   assert.doesNotMatch(network,/body = scope\.bodyText|new Request\(request, \{ body: scope\.bodyText \}\)/);
   assert.match(network,/摘要请求包含全部/);

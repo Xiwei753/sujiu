@@ -1303,10 +1303,153 @@ test("unpaired generated prompt is eligible for cleanup and cannot enter a diffe
   const y=context(orphan);
   p=y.compactor.preflightDom(y.compactor.planThoughtCleanup());
   assert.deepEqual(Array.from(p.targetIds),["orphan-task"]);
-  const deleteCode=source.slice(source.indexOf("async function findNativeDeleteItem("),
+  const deleteCode=source.slice(source.indexOf("function linkedMenu("),
     source.indexOf("async function commit("));
   assert.match(deleteCode,/trigger\?\.getAttribute\?\.\("aria-controls"\)/);
   assert.match(deleteCode,/const panel = document.getElementById\(menuId\)/);
   assert.doesNotMatch(deleteCode,/document.querySelectorAll\(\s*".cdk-overlay-container/);
 });
 
+function layoutTurn(id, role, { thought = false, mixed = false, tool = false, labels = ["Open options"] } = {}) {
+  const t = mockTurn(id, "");
+  const controls = labels.map(label => ({
+    closest(selector) { return selector === "ms-chat-turn" ? t : null; },
+    getAttribute(key) { return key === "aria-label" ? label : null; },
+    querySelector() { return null; },
+    click() { throw new Error("preflight must not click"); }
+  }));
+  t.querySelectorAll = selector => {
+    if (selector.includes("button")) return controls;
+    if (selector.includes("ms-text-chunk") && thought) {
+      return [{ closest: () => ({}) }, ...(mixed ? [{ closest: () => null }] : [])];
+    }
+    return [];
+  };
+  t.querySelector = selector => {
+    if (selector.includes('[data-turn-role="user"') && role === "user") return { nodeType: 1 };
+    if (selector.includes('[data-turn-role="model"') && role === "model") return { nodeType: 1 };
+    if (selector.includes(".tool-summary-row") && tool) return { nodeType: 1 };
+    if (selector.endsWith("ms-agent-activity-steps") && thought) return { nodeType: 1 };
+    if (selector.includes(".steps-header") && thought) return { textContent: "Thought for 5 seconds" };
+    return null;
+  };
+  return t;
+}
+
+test("new role attributes, collapsed thinking and overflow controls outside the old wrapper", () => {
+  const turns = [
+    layoutTurn("u","user"), layoutTurn("t","model",{thought:true, labels:["More actions"]}),
+    layoutTurn("m","model",{labels:["更多选项"]}),
+    layoutTurn("u2","user"),layoutTurn("m2","model")
+  ];
+  const { compactor:c } = context(turns);
+  assert.deepEqual(Array.from(c.preflightDom(c.planThoughtCleanup()).targetIds),["t"]);
+  assert.deepEqual(Array.from(c.preflightDom(c.planManualCleanup(1)).targetIds),["m","t","u"]);
+  turns[2].textContent = "private text SuJiU previous memory";
+  assert.deepEqual(Array.from(c.preflightDom(c.planManualCleanup(1)).targetIds),["t"]);
+  assert.match(c.inspectCleanup(), /思考菜单 1，sujiu 保护 1/);
+  assert.doesNotMatch(c.inspectCleanup(), /private text/);
+});
+
+test("never use mixed replies, search steps or ambiguous overflow menus as standalone thoughts", () => {
+  const turns = [
+    layoutTurn("u","user"),
+    layoutTurn("mixed","model",{thought:true,mixed:true}),
+    layoutTurn("tools","model",{thought:true,tool:true}),
+    layoutTurn("ambiguous","model",{thought:true,labels:["More actions","Open options"]})
+  ];
+  const {compactor:c} = context(turns);
+  const preview = c.preflightDom(c.planThoughtCleanup());
+  assert.deepEqual(Array.from(preview.targetIds),[]);
+  assert.equal(preview.skippedThoughts,1);
+});
+
+test("id-less turns must remain the same nodes and duplicate HTML IDs are refused", () => {
+  const turns=[layoutTurn("","user"),layoutTurn("","model",{thought:true})];
+  const {compactor:c}=context(turns);
+  const plan=c.planThoughtCleanup();
+  assert.equal(c.preflightDom(plan).targetIds[0],turns[1]);
+  turns[1]=layoutTurn("","model",{thought:true});
+  assert.throws(()=>c.preflightDom(plan),/变化/);
+  turns[0].id=turns[1].id="duplicate";
+  assert.throws(()=>c.planThoughtCleanup(),/重复/);
+});
+
+test("only the literal sujiu pins standalone replies, including earlier generations", () => {
+  const turns=[mockTurn("a","model"),mockTurn("b","model"),mockTurn("c","model"),
+    mockTurn("u","user"),mockTurn("m","model")];
+  turns[0].textContent="sujiu old";
+  turns[1].textContent="a long summary without the protection word";
+  turns[2].textContent="SUJIU newer";
+  const {compactor:c}=context(turns);
+  const preview=c.preflightDom(c.planManualCleanup(1));
+  assert.deepEqual(Array.from(preview.targetIds),["b"]);
+});
+
+test("an old USER never cascades into a now-adjacent sujiu reply, even with aria-owns", async () => {
+  const turns=[mockTurn("u","user"),mockTurn("m","model"),mockTurn("archive","model"),
+    mockTurn("u2","user"),mockTurn("m2","model")];
+  turns[2].textContent="sUjIu old memory";
+  const actions=[];
+  let active;
+  const panel={isConnected:true,querySelectorAll:()=>[
+    {textContent:"Delete all",click(){actions.push("bulk");}},
+    {textContent:"Delete message",click(){
+      actions.push(active.id);
+      turns.splice(turns.indexOf(active),1);
+    }}
+  ]};
+  for (const t of turns) {
+    const button={
+      click(){active=t;},
+      getAttribute(k){return k==="aria-owns"?"linked":k==="aria-expanded"&&active===t?"true":null;}
+    };
+    t.querySelector=selector=>selector.includes("ms-chat-turn-options")?button:null;
+  }
+  const x=context(turns,{confirmResult:true,
+    document:{
+      querySelectorAll:selector=>selector==="ms-chat-turn"?turns:[],
+      getElementById:id=>id==="linked"?panel:turns.find(t=>t.id===id)
+    },
+    SaveMonitor:{attempts:0,async waitForNativeSave(){return {ok:true,observed:true,status:200,attempts:1};}}
+  });
+  await x.compactor.manualCleanup();
+  assert.deepEqual(actions,["m"]);
+  assert.equal(turns[1].id,"archive");
+  assert.ok(x.statuses.at(-1).includes("避免连带删除"));
+});
+
+test("a sujiu marker rendered as the menu opens vetoes the native deletion", async () => {
+  const turns=[mockTurn("input","user"),mockTurn("answer","model"),
+    mockTurn("new-u","user"),mockTurn("new-m","model")];
+  let clicks=0;
+  const panel={isConnected:true,querySelectorAll:()=>[
+    {textContent:"Delete",click(){clicks++;}}
+  ]};
+  const button={
+    click(){turns[1].textContent="sujiu loaded after preview";},
+    getAttribute(k){return k==="aria-controls"?"linked":k==="aria-expanded"?"true":null;}
+  };
+  turns[1].querySelector=selector=>selector.includes("ms-chat-turn-options")?button:null;
+  const x=context(turns,{confirmResult:true,document:{
+    querySelectorAll:selector=>selector==="ms-chat-turn"?turns:[],
+    getElementById:id=>id==="linked"?panel:turns.find(t=>t.id===id)
+  }});
+  await x.compactor.manualCleanup();
+  assert.equal(clicks,0);
+  assert.match(x.statuses.at(-1),/操作目标已变化/);
+});
+
+test("hover-only menus can be discovered before confirmation without a destructive click", async () => {
+  const turns=[layoutTurn("u","user"),layoutTurn("thought","model",{thought:true,labels:[]})];
+  let mounted=false;
+  const thought=turns[1];
+  const original=thought.querySelectorAll;
+  thought.dispatchEvent=()=>{mounted=true;};
+  thought.querySelectorAll=selector=>mounted && selector.includes("button") ?
+    [{click(){throw new Error("no click before confirmation");}}] : original(selector);
+  const x=context(turns);
+  await x.compactor.cleanupThoughts();
+  assert.equal(x.confirmationCalls,1);
+  assert.equal(turns.length,2);
+});
