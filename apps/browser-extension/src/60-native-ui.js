@@ -12,36 +12,16 @@
                 UI.injectButton();
             });
 
-            const observer = new MutationObserver(() => {
-                UI.injectButton();
-            });
-
-            function startObserver() {
-                let attached = false;
-                for (const doc of UI.getCandidateDocuments()) {
-                    if (doc.body) {
-                        observer.observe(doc.body, { childList: true, subtree: true });
-                        attached = true;
-                    }
-                }
-                if (attached) {
-                    log.ui("MutationObserver for button injection started");
-                } else {
-                    log.ui("Document body not ready for observer");
-                }
-            }
-
-            if (document.readyState === "loading") {
-                document.addEventListener("DOMContentLoaded", startObserver, { once: true });
-            } else {
-                startObserver();
-            }
-
-            setInterval(() => UI.injectButton(), 2000);
+            // Streamed Markdown and virtual scrolling both mutate the entire
+            // chat subtree. Only reconcile the optional toolbar on a timer.
+            setInterval(() => {
+                if (!document.hidden && !document.getElementById(Config.UI.BUTTON_ID)) UI.injectButton();
+            }, 2000);
         },
 
         injectButton() {
-            if (!window.location.href.includes(Config.UI.TARGET_PATH)) return;
+            if (!window.location.href.includes(Config.UI.TARGET_PATH) ||
+                document.getElementById(Config.UI.BUTTON_ID)) return;
             for (const doc of UI.getCandidateDocuments()) {
                 if (doc.getElementById(Config.UI.BUTTON_ID)) return;
                 const toolbar = UI.findToolbar(doc);

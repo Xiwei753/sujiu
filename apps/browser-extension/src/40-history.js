@@ -181,70 +181,6 @@
         }
     }
 
-    async function getRebuildSourceTurns() {
-        const currentPromptId = Branching.getCurrentPromptId();
-        if (state.lastResolvedPromptThread?.length) {
-            if (!currentPromptId || !state.lastResolvedPromptId || state.lastResolvedPromptId === currentPromptId) {
-                const resolvedTurns = extractResolvedTurns(state.lastResolvedPromptThread);
-                assertSupportedEntries(state.lastResolvedPromptThread, resolvedTurns);
-                if (resolvedTurns.length) {
-                    log.net("Rebuilding conversation from resolved prompt thread", {
-                        promptId: state.lastResolvedPromptId,
-                        turnCount: resolvedTurns.length,
-                        updatedAt: state.lastResolvedPromptUpdatedAt
-                    });
-                    return resolvedTurns;
-                }
-            } else {
-                log.net("Resolved prompt thread does not match current prompt, skipping", {
-                    currentPromptId,
-                    resolvedPromptId: state.lastResolvedPromptId
-                });
-            }
-        }
-
-        const fetchedCapture = await ensureResolvedPromptThread(currentPromptId);
-        if (fetchedCapture?.entries?.length) {
-            const fetchedTurns = extractResolvedTurns(fetchedCapture.entries);
-            assertSupportedEntries(fetchedCapture.entries, fetchedTurns);
-            if (fetchedTurns.length) {
-                log.net("Rebuilding conversation from on-demand resolved prompt thread", {
-                    promptId: fetchedCapture.promptId,
-                    turnCount: fetchedTurns.length
-                });
-                return fetchedTurns;
-            }
-        }
-
-        if (!state.lastPromptHistory) {
-            return [];
-        }
-
-        log.net("Rebuilding conversation using stored GenerateContent history", {
-            summary: describePromptHistory(state.lastPromptHistory)
-        });
-        const fallback = extractTurns(state.lastPromptHistory);
-        if (fallback.some(turn => turn.role !== "user" && turn.role !== "model")) {
-            throw new Error("GenerateContent 历史包含未支持的消息角色");
-        }
-        return fallback;
-    }
-
-    async function ensureResolvedPromptThread(promptId) {
-        if (!promptId) {
-            return null;
-        }
-        if (state.lastResolvedPromptThread?.length && (!state.lastResolvedPromptId || state.lastResolvedPromptId === promptId)) {
-            return {
-                promptId: state.lastResolvedPromptId || promptId,
-                title: getResolvedPromptTitle(state.lastResolvedPromptRoot),
-                root: state.lastResolvedPromptRoot ? deepClone(state.lastResolvedPromptRoot) : null,
-                entries: state.lastResolvedPromptThread.map(entry => deepClone(entry))
-            };
-        }
-        return fetchResolvedPromptThread(promptId);
-    }
-
     async function fetchResolvedPromptThread(promptId) {
         const authHeader = await buildSapisidAuthHeader();
         if (!authHeader) {
@@ -279,7 +215,6 @@
                 log.net("ResolveDriveResource fetch returned no reusable thread", { promptId });
                 return null;
             }
-            rememberResolvedPromptCapture(capture, "Fetched resolved prompt thread on demand");
             return capture;
         } catch (err) {
             log.net("ResolveDriveResource fetch threw", err);
@@ -361,7 +296,7 @@
                 turns.push({
                     role,
                     text,
-                    entry: deepClone(entry)
+                    entry
                 });
             }
         }
@@ -387,29 +322,6 @@
             }
         }
         return buffer;
-    }
-
-    function rememberResolvedPromptCapture(capture, label = "Captured resolved prompt thread") {
-        if (!capture?.entries?.length) {
-            return;
-        }
-        state.lastResolvedPromptThread = capture.entries.map(entry => deepClone(entry));
-        state.lastResolvedPromptRoot = Array.isArray(capture.root) ? deepClone(capture.root) : null;
-        state.lastResolvedPromptId = capture.promptId;
-        state.lastResolvedPromptUpdatedAt = Date.now();
-        log.net(label, describeResolvedPromptCapture(capture));
-    }
-
-    function maybeCaptureResolvedPromptThread(url, bodyText, parsed = null) {
-        if (!isTargetRequest(url, "RESOLVE") || typeof bodyText !== "string") {
-            return;
-        }
-        const payload = parsed || safeParseJSON(bodyText);
-        const capture = extractResolvedPromptThread(payload);
-        if (!capture?.entries?.length) {
-            return;
-        }
-        rememberResolvedPromptCapture(capture);
     }
 
     function collectPromptIds(value, matches = [], seen = new Set()) {
@@ -458,8 +370,9 @@
         return {
             promptId: extractMutationPromptId(root),
             title: getResolvedPromptTitle(root),
-            root: deepClone(root),
-            entries: primaryThread.filter(Array.isArray).map(entry => deepClone(entry))
+            // The caller owns this fresh JSON parse. All consumers are read-only.
+            root,
+            entries: primaryThread.filter(Array.isArray)
         };
     }
 

@@ -93,6 +93,62 @@ const ComposerTools = (() => {
         return answer ? "本轮未检测到搜索记录" : "暂未检测到本轮回复";
     }
 
+    // A fixed-size local textarea keeps typing and IME updates out of the
+    // site's reactive composer. Only an explicit commit touches the draft.
+    function scratchpad(input, make, button) {
+        const popup = make("dialog");
+        popup.setAttribute("aria-label", "流畅输入");
+        const text = make("textarea");
+        text.setAttribute("aria-label", "待插入文字");
+        text.placeholder = "在这里输入，写完再一次性插入原草稿";
+        text.rows = 9;
+        text.spellcheck = false;
+        const note = make("p");
+        note.setAttribute("role", "status");
+        let route, before, composingText = false;
+        text.addEventListener("compositionstart", () => { composingText = true; });
+        text.addEventListener("compositionend", () => { composingText = false; });
+        for (const type of ["input","beforeinput","keydown","keypress","keyup","change","paste",
+            "compositionstart","compositionupdate","compositionend","click"]) {
+            popup.addEventListener(type, e => e.stopPropagation());
+        }
+        function reset() {
+            if (popup.open) popup.close();
+            text.value = "";
+            route = before = null;
+            composingText = false;
+        }
+        function open() {
+            if (route !== location.pathname) reset();
+            route = location.pathname;
+            before = input.value;
+            note.textContent = "插入到原草稿光标处，不自动发送。关闭可暂留，刷新或切换对话会清空。";
+            popup.showModal();
+            text.focus();
+        }
+        function apply() {
+            if (composingText || !text.value) return;
+            if (route !== location.pathname || before !== input.value) {
+                note.textContent = "会话或原草稿已变化，请先复制这里的文字。";
+                return;
+            }
+            // Restore the native focus before applying the one input event.
+            popup.close();
+            try {
+                insert(input, text.value);
+                reset();
+            } catch (error) {
+                note.textContent = String(error.message || error);
+                popup.showModal();
+                text.focus();
+            }
+        }
+        const actions = make("div", "", "actions");
+        actions.append(button("插入草稿", apply, "accent"), button("关闭", () => popup.close()));
+        popup.append(make("h2", "流畅输入"), text, note, actions);
+        return { popup, open, reset };
+    }
+
     function mount(input) {
         const doc = input.ownerDocument;
         const container = input.closest(".prompt-box-container, ms-prompt-box, ms-prompt-input-wrapper");
@@ -239,8 +295,9 @@ const ComposerTools = (() => {
         for (const event of ["keydown","keyup","keypress","click"]) {
             bar.addEventListener(event,e=>e.stopPropagation());
         }
-        bar.append(search,open,quick);
-        root.append(css,bar,notice,dialog);
+        const draft = scratchpad(input, make, button);
+        bar.append(search,open,button("流畅输入", draft.open),quick);
+        root.append(css,bar,notice,dialog,draft.popup);
         const row = container.querySelector(".textarea-row");
         container.insertBefore(host, row?.parentNode === container ? row : container.firstChild);
         const onInput = () => {
@@ -254,16 +311,17 @@ const ComposerTools = (() => {
         syncSearch();
         try {render();} catch {tell("常用提示词暂时无法读取");}
         return {
-            host,input,
+            host,input,ticks:0,
             refresh() {
                 if (location.pathname !== path) {
                     if (!path.endsWith("/new_chat")) watch = null;
                     path = location.pathname;
                     if (dialog.open) dialog.close();
+                    draft.reset();
                     notice.textContent = "";
                 }
                 syncSearch();
-                if (!watch || input.value || dialog.open) return;
+                if (!watch || input.value || dialog.open || draft.popup.open) return;
                 if (watch.path !== path) {
                     if (!watch.path.endsWith("/new_chat")) { watch = null; return; }
                     watch.path = path;
@@ -276,6 +334,7 @@ const ComposerTools = (() => {
                 else if (status.startsWith("已检测") || ++watch.idleChecks >= 30) watch = null;
             },
             unmount() {
+                draft.reset();
                 input.removeEventListener("input",onInput);
                 host.remove();
             }
@@ -286,6 +345,16 @@ const ComposerTools = (() => {
         if (!document.body || document.hidden) return;
         const inChat = /\/prompts\//.test(location.pathname);
         if (!inChat) watch = null;
+        // On a stable page avoid a whole-document selector and synchronous
+        // layout read every second. Revalidate at insertion and periodically
+        // in case another extension swaps the visible composer in place.
+        if (inChat && mounted?.host.isConnected && mounted.input.isConnected &&
+            mounted.input.closest(".prompt-box-container, ms-prompt-box, ms-prompt-input-wrapper") === mounted.host.parentNode &&
+            ++mounted.ticks < 10) {
+            mounted.refresh();
+            return;
+        }
+        if (mounted) mounted.ticks = 0;
         const input = inChat ? findInput(document) : null;
         if (mounted && (mounted.input !== input || !mounted.host.isConnected)) {
             mounted.unmount();
@@ -304,5 +373,5 @@ const ComposerTools = (() => {
         if (document.readyState === "loading") document.addEventListener("DOMContentLoaded",refresh,{once:true});
         else refresh();
     }
-    return Object.freeze({init, findInput, insert, searchStatus, SEARCH});
+    return Object.freeze({init, findInput, insert, searchStatus, scratchpad, SEARCH});
 })();

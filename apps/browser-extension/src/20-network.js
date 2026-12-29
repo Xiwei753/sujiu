@@ -13,7 +13,9 @@
                 hookChildFrames("load");
             });
 
-            setInterval(() => hookChildFrames("poll"), 2000);
+            setInterval(() => {
+                if (!document.hidden && window.frames.length) hookChildFrames("poll");
+            }, 2000);
         }
     };
 
@@ -57,44 +59,40 @@
         const originalFetch = ctx.fetch.bind(ctx);
 
         ctx.fetch = async function interceptFetch(input, init = {}) {
-            const url = typeof input === "string" ? input : input?.url;
+            const url = typeof input === "string" ? input : input?.url || input?.href;
             const shouldLogGenerate = isTargetRequest(url, "GENERATE");
-            const shouldCaptureResolve = isTargetRequest(url, "RESOLVE");
             const shouldMonitorSave = isTargetRequest(url, "UPDATE");
+            if (shouldLogGenerate || shouldMonitorSave || isTargetRequest(url, "RESOLVE")) {
+                // The on-demand reader needs account headers, not a second
+                // copy of the complete conversation or streamed response.
+                try {
+                    const headers = new Headers(init?.headers ?? input?.headers);
+                    rememberGoogleApiKey(Object.fromEntries(headers.entries()), url);
+                } catch {}
+            }
             if (shouldMonitorSave) {
                 const result = await originalFetch(input, init);
                 SaveMonitor.record(result.status, url);
                 return result;
             }
-            if (!shouldLogGenerate && !shouldCaptureResolve) {
+            if (!shouldLogGenerate || !state.compressionInProgress || !state.activeCompressionMarker) {
                 return originalFetch(input, init);
             }
-            let request;
             try {
-                request = new Request(input, init);
-            } catch {
-                // Never break the host application because our inspector cannot clone a request.
-                return originalFetch(input, init);
-            }
-            if (shouldLogGenerate && state.compressionInProgress && state.activeCompressionMarker) {
-                try {
-                    const summary = RequestScope.prepare(await request.clone().text(),
-                        state.activeCompressionMarker, state.activeCompressionKeepRounds);
-                    if (!summary) throw new Error("本次请求未包含有效的摘要任务标识");
-                    state.scopedCompression = summary;
-                    CompactionTask.confirmFullHistory(Branching.getCurrentPromptId(),
-                        state.activeCompressionMarker, summary);
-                    PromptPanel.status("摘要请求包含全部 " + summary.transmittedRounds +
-                        " 轮；最近 " + summary.recentRounds + " 轮原文仅在清理时保留");
-                } catch (error) {
-                    PromptPanel.status("摘要请求已阻止：" + String(error?.message || error));
-                    Compression.finalizeRun();
-                    throw error;
+                if (typeof init?.body?.getReader === "function") {
+                    throw new Error("无法在不消耗请求流的情况下核对摘要");
                 }
+                const bodyText = typeof init?.body === "string" ? init.body :
+                    init?.body != null ? await new Response(init.body).text() : await input.clone().text();
+                const summary = RequestScope.prepare(bodyText,
+                    state.activeCompressionMarker, state.activeCompressionKeepRounds);
+                if (!summary) throw new Error("本次请求未包含有效的摘要任务标识");
+                recordSummaryRequest(url, summary);
+            } catch (error) {
+                PromptPanel.status("摘要请求已阻止：" + String(error?.message || error));
+                Compression.finalizeRun();
+                throw error;
             }
-            // No request reconstruction: preserve Google's exact native
-            // payload, including every recent conversation turn.
-            if (shouldLogGenerate) await logRequestPayload(request);
             let response;
             try {
                 response = await originalFetch(input, init);
@@ -107,10 +105,7 @@
                 throw error;
             }
 
-            if (shouldLogGenerate || shouldCaptureResolve) {
-                void logResponsePayload(request.url, response.clone());
-            }
-
+            if (state.compressionInProgress) void logResponsePayload(url, response.clone());
             return response;
         };
 
@@ -124,45 +119,17 @@
         }
     }
 
-    async function logRequestPayload(request) {
-        try {
-            const clonedRequest = request.clone();
-            const bodyText = await clonedRequest.text();
-            const headers = Object.fromEntries(clonedRequest.headers.entries());
-            rememberGoogleApiKey(headers, clonedRequest.url);
-
-            // Sensitive headers are never logged.
-            try {
-
-            } catch {
-
-            }
-
-            emitNetworkEvent(Config.EVENTS.REQUEST, {
-                url: clonedRequest.url,
-                headers,
-                bodyText
-            });
-        } catch (err) {
-            console.warn(Config.TAGS.NET, "Failed to read request body:", err);
-        }
+    function recordSummaryRequest(url, summary) {
+        CompactionTask.confirmFullHistory(Branching.getCurrentPromptId(),
+            state.activeCompressionMarker, summary);
+        PromptPanel.status("摘要请求包含全部 " + summary.transmittedRounds +
+            " 轮；最近 " + summary.recentRounds + " 轮原文仅在清理时保留");
+        emitNetworkEvent(Config.EVENTS.REQUEST, { url, bodyText: summary.bodyText });
     }
 
     async function logResponsePayload(url, response) {
         try {
             const bodyText = await response.text();
-            const parsed = safeParseJSON(bodyText);
-            maybeCaptureResolvedPromptThread(url, bodyText, parsed);
-
-
-            if (isTargetRequest(url, "RESOLVE")) {
-
-            } else if (parsed) {
-
-            } else {
-
-            }
-
             emitNetworkEvent(Config.EVENTS.RESPONSE, {
                 url,
                 status: response.status,
@@ -186,6 +153,7 @@
         function WrappedXHR() {
             const realXHR = new OriginalXHR();
             let monitored = false;
+            let summaryRequest = false;
             let requestUrl = null;
             const requestHeaders = {};
 
@@ -193,6 +161,8 @@
             realXHR.open = function (...args) {
                 const [, url] = args;
                 requestUrl = url || null;
+                summaryRequest = false;
+                for (const name of Object.keys(requestHeaders)) delete requestHeaders[name];
                 monitored = Boolean(url) && (isTargetRequest(url, "GENERATE") ||
                     isTargetRequest(url, "RESOLVE") || isTargetRequest(url, "UPDATE"));
                 if (monitored) {
@@ -203,8 +173,8 @@
 
             const originalSetRequestHeader = realXHR.setRequestHeader;
             realXHR.setRequestHeader = function (name, value) {
-                if (typeof name === "string") {
-                    requestHeaders[name] = value;
+                if (typeof name === "string" && /^x-goog-(?:api-key|authuser)$/i.test(name)) {
+                    requestHeaders[name.toLowerCase()] = value;
                     rememberGoogleApiKey(requestHeaders, resolveUrl(requestUrl));
                 }
                 return originalSetRequestHeader.apply(this, arguments);
@@ -214,51 +184,28 @@
             realXHR.send = function (body) {
                 if (monitored) {
                     const absoluteUrl = resolveUrl(requestUrl);
-                    let bodyText = bodyToText(body);
+                    rememberGoogleApiKey(requestHeaders, absoluteUrl);
                     if (isTargetRequest(absoluteUrl, "GENERATE") &&
                         state.compressionInProgress && state.activeCompressionMarker) {
                         try {
-                            const summary = RequestScope.prepare(bodyText,
+                            const summary = RequestScope.prepare(bodyToText(body),
                                 state.activeCompressionMarker, state.activeCompressionKeepRounds);
                             if (!summary) throw new Error("本次请求缺少有效的摘要任务标识");
-                            state.scopedCompression = summary;
-                            CompactionTask.confirmFullHistory(Branching.getCurrentPromptId(),
-                                state.activeCompressionMarker, summary);
-                            PromptPanel.status("摘要请求包含全部 " + summary.transmittedRounds +
-                                " 轮；最近 " + summary.recentRounds + " 轮原文仅在清理时保留");
+                            recordSummaryRequest(absoluteUrl, summary);
+                            summaryRequest = true;
                         } catch (error) {
                             PromptPanel.status("摘要请求已阻止：" + String(error?.message || error));
                             Compression.finalizeRun();
                             throw error;
                         }
                     }
-                    const headers = Object.keys(requestHeaders).length ? { ...requestHeaders } : null;
-                    rememberGoogleApiKey(headers, absoluteUrl);
-
-
-                    if (bodyText) {
-                        try {
-
-                        } catch {
-
-                        }
-                    } else {
-
-                    }
-
-                    emitNetworkEvent(Config.EVENTS.REQUEST, {
-                        url: absoluteUrl,
-                        headers,
-                        bodyText
-                    });
                 }
                 return originalSend.apply(this, arguments);
             };
 
             for (const eventName of ["error", "abort", "timeout"]) {
                 realXHR.addEventListener(eventName, () => {
-                    if (monitored &&
-                        isTargetRequest(resolveUrl(requestUrl), "GENERATE") &&
+                    if (summaryRequest &&
                         state.compressionInProgress) {
                         Compression.finalizeRun();
                         PromptPanel.status("Google 摘要请求中断，插件操作状态已释放");
@@ -275,18 +222,7 @@
                     SaveMonitor.record(realXHR.status, responseUrl);
                     return;
                 }
-                const parsed = safeParseJSON(realXHR.responseText);
-                maybeCaptureResolvedPromptThread(responseUrl, realXHR.responseText, parsed);
-
-
-                if (isTargetRequest(responseUrl, "RESOLVE")) {
-
-                } else if (parsed) {
-
-                } else {
-
-                }
-
+                if (!summaryRequest || !state.compressionInProgress) return;
                 emitNetworkEvent(Config.EVENTS.RESPONSE, {
                     url: responseUrl,
                     status: realXHR.status,
@@ -330,7 +266,7 @@
         }
         if (ArrayBuffer.isView(body)) {
             try {
-                return new TextDecoder().decode(body.buffer);
+                return new TextDecoder().decode(body);
             } catch {
                 return null;
             }

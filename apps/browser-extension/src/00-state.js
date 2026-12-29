@@ -55,18 +55,12 @@
         isAppContext: location.pathname.startsWith("/app/"),
         topWindow: unsafeWindow?.top || window
     };
-    const SCRIPT_VERSION = "0.4.18";
+    const SCRIPT_VERSION = "0.4.19";
 
     const state = {
         compressionInProgress: false,
         compressionRequestPending: false,
         compressionResponsePending: false,
-        lastPromptHistory: null,
-        lastPromptHistoryUpdatedAt: 0,
-        lastResolvedPromptThread: null,
-        lastResolvedPromptRoot: null,
-        lastResolvedPromptId: null,
-        lastResolvedPromptUpdatedAt: 0,
         googleApiKey: "",
         googleAuthUser: "0",
         googleApiKeyUpdatedAt: 0,
@@ -75,7 +69,6 @@
         activeCompressionPrompt: "",
         activeCompressionMarker: "",
         activeCompressionKeepRounds: 0,
-        scopedCompression: null,
         activeCompressionSnippet: Config.PROMPTS.SNIPPET
     };
 

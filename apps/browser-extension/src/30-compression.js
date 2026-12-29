@@ -30,7 +30,6 @@
             state.activeCompressionSnippet = deriveSnippet(getCompressPrompt());
             state.activeCompressionMarker = task.marker;
             state.activeCompressionKeepRounds = task.keepRounds;
-            state.scopedCompression = null;
             state.compressionInProgress = true;
             state.compressionRequestPending = true;
             state.compressionResponsePending = false;
@@ -55,8 +54,6 @@
         },
 
         prepareRunContext() {
-            state.lastPromptHistory = null;
-            state.lastPromptHistoryUpdatedAt = 0;
             state.historyCapturePending = true;
             state.compressionRequestPending = false;
             state.compressionResponsePending = false;
@@ -72,23 +69,8 @@
                 return;
             }
 
-            if (isCompressionBody && state.historyCapturePending) {
-                state.historyCapturePending = false;
-                const payload = safeParseJSON(detail.bodyText);
-                if (payload) {
-                    state.lastPromptHistory = payload;
-                    state.lastPromptHistoryUpdatedAt = Date.now();
-                    log.net("Stored prompt history snapshot for compression", {
-                        ...describePromptHistory(payload)
-                    });
-                } else {
-                    log.net("Compression request detected but prompt history parse failed");
-                }
-            } else if (state.historyCapturePending && !isCompressionBody) {
-                log.net("Compression history capture pending, skipping non-compression request");
-            }
-
             if (isCompressionBody && state.compressionInProgress) {
+                state.historyCapturePending = false;
                 state.compressionRequestPending = false;
                 state.compressionResponsePending = true;
                 log.net("Compression GenerateContent request captured");

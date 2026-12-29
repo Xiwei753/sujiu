@@ -810,6 +810,26 @@
             return null;
         }
 
+        // Only the nearest preceding input can own this reply. Rebuilding
+        // the archive inventory here twice per deletion rereads the entire
+        // conversation and loses markers on virtualized inputs.
+        function belongsToTask(turns, reply, originals) {
+            const index = turns.indexOf(reply);
+            if (index < 0) return true;
+            for (let i = index - 1; i >= 0; i--) {
+                const candidate = turns[i];
+                const saved = originals.get(turnKey(candidate));
+                if (isPlaceholder(candidate)) {
+                    if (saved.role === "user") return Boolean(saved.taskId);
+                    continue;
+                }
+                const role = normalizeType(candidate);
+                if (role !== saved.role) return true;
+                if (role === "user") return Boolean(saved.taskId || temporaryTaskId(candidate));
+            }
+            return false;
+        }
+
         function hasFollowingReply(turns, turn) {
             const index = turns.indexOf(turn);
             if (index < 0) return true;
@@ -851,7 +871,7 @@
             if (!sameOrder(liveTurns, originals)) {
                 return { deleted: false, reason: "消息列表或顺序发生变化", halt: true };
             }
-            if (type === "model" && pairedArchiveIds(liveTurns).has(id)) {
+            if (type === "model" && belongsToTask(liveTurns, turn, originals)) {
                 return { deleted: false, reason: "该模型回复属于插件压缩结果" };
             }
             if (isTask && temporaryTasks(liveTurns).some(task =>
@@ -885,7 +905,7 @@
             if (Branching.getCurrentPromptId() !== promptId || liveTurn(id) !== turn ||
                 isPlaceholder(turn) || normalizeType(turn) !== type || (type !== "thought" && isProtectedTurn(turn)) ||
                 (type === "user" && hasFollowingReply(currentTurns, turn)) ||
-                (type === "model" && pairedArchiveIds(currentTurns).has(id)) ||
+                (type === "model" && belongsToTask(currentTurns, turn, originals)) ||
                 (turn.contains && !turn.contains(button)) || linkedMenu(button) !== panel ||
                 (panel.contains && !panel.contains(item))) {
                 return { deleted: false, reason: "菜单打开后消息或操作目标已变化" };
@@ -969,7 +989,8 @@
                 return;
             }
             const originals = new Map((records || readTurns()).map((turn, index) =>
-                [turnKey(turn), { turn: turn[scanned] ? turn.node : turn, index, role: normalizeType(turn) }]));
+                [turnKey(turn), { turn: turn[scanned] ? turn.node : turn, index,
+                    role: normalizeType(turn), taskId: temporaryTaskId(turn) }]));
             if (records) PromptPanel.status("已检查全部 " + records.length + " 条消息，尚未删除。");
             if (!confirm(prompt)) return;
             checkSession(plan.promptId);

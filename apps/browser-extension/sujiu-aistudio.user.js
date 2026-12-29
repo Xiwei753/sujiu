@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Sujiu AI Studio Tools
 // @namespace    https://github.com/Xiwei753/sujiu
-// @version      0.4.18
+// @version      0.4.19
 // @updateURL    https://raw.githubusercontent.com/Xiwei753/sujiu/main/apps/browser-extension/sujiu-aistudio.user.js
 // @downloadURL  https://raw.githubusercontent.com/Xiwei753/sujiu/main/apps/browser-extension/sujiu-aistudio.user.js
 // @description  AI Studio manual context compaction and history cleanup
@@ -13,7 +13,7 @@
 // ==/UserScript==
 (function () {
 "use strict";
-const bootstrapStatus = { version: "0.4.18", phase: "loaded", loadedAt: new Date().toISOString() };
+const bootstrapStatus = { version: "0.4.19", phase: "loaded", loadedAt: new Date().toISOString() };
 window.__SUJIU_AISTUDIO_BOOT__ = bootstrapStatus;
 console.info("[Sujiu AI Studio] injected", bootstrapStatus.version, location.href);
 try {
@@ -75,18 +75,12 @@ const unsafeWindow = window;
         isAppContext: location.pathname.startsWith("/app/"),
         topWindow: unsafeWindow?.top || window
     };
-    const SCRIPT_VERSION = "0.4.18";
+    const SCRIPT_VERSION = "0.4.19";
 
     const state = {
         compressionInProgress: false,
         compressionRequestPending: false,
         compressionResponsePending: false,
-        lastPromptHistory: null,
-        lastPromptHistoryUpdatedAt: 0,
-        lastResolvedPromptThread: null,
-        lastResolvedPromptRoot: null,
-        lastResolvedPromptId: null,
-        lastResolvedPromptUpdatedAt: 0,
         googleApiKey: "",
         googleAuthUser: "0",
         googleApiKeyUpdatedAt: 0,
@@ -95,7 +89,6 @@ const unsafeWindow = window;
         activeCompressionPrompt: "",
         activeCompressionMarker: "",
         activeCompressionKeepRounds: 0,
-        scopedCompression: null,
         activeCompressionSnippet: Config.PROMPTS.SNIPPET
     };
 
@@ -345,7 +338,9 @@ const unsafeWindow = window;
                 hookChildFrames("load");
             });
 
-            setInterval(() => hookChildFrames("poll"), 2000);
+            setInterval(() => {
+                if (!document.hidden && window.frames.length) hookChildFrames("poll");
+            }, 2000);
         }
     };
 
@@ -389,44 +384,40 @@ const unsafeWindow = window;
         const originalFetch = ctx.fetch.bind(ctx);
 
         ctx.fetch = async function interceptFetch(input, init = {}) {
-            const url = typeof input === "string" ? input : input?.url;
+            const url = typeof input === "string" ? input : input?.url || input?.href;
             const shouldLogGenerate = isTargetRequest(url, "GENERATE");
-            const shouldCaptureResolve = isTargetRequest(url, "RESOLVE");
             const shouldMonitorSave = isTargetRequest(url, "UPDATE");
+            if (shouldLogGenerate || shouldMonitorSave || isTargetRequest(url, "RESOLVE")) {
+                // The on-demand reader needs account headers, not a second
+                // copy of the complete conversation or streamed response.
+                try {
+                    const headers = new Headers(init?.headers ?? input?.headers);
+                    rememberGoogleApiKey(Object.fromEntries(headers.entries()), url);
+                } catch {}
+            }
             if (shouldMonitorSave) {
                 const result = await originalFetch(input, init);
                 SaveMonitor.record(result.status, url);
                 return result;
             }
-            if (!shouldLogGenerate && !shouldCaptureResolve) {
+            if (!shouldLogGenerate || !state.compressionInProgress || !state.activeCompressionMarker) {
                 return originalFetch(input, init);
             }
-            let request;
             try {
-                request = new Request(input, init);
-            } catch {
-                // Never break the host application because our inspector cannot clone a request.
-                return originalFetch(input, init);
-            }
-            if (shouldLogGenerate && state.compressionInProgress && state.activeCompressionMarker) {
-                try {
-                    const summary = RequestScope.prepare(await request.clone().text(),
-                        state.activeCompressionMarker, state.activeCompressionKeepRounds);
-                    if (!summary) throw new Error("本次请求未包含有效的摘要任务标识");
-                    state.scopedCompression = summary;
-                    CompactionTask.confirmFullHistory(Branching.getCurrentPromptId(),
-                        state.activeCompressionMarker, summary);
-                    PromptPanel.status("摘要请求包含全部 " + summary.transmittedRounds +
-                        " 轮；最近 " + summary.recentRounds + " 轮原文仅在清理时保留");
-                } catch (error) {
-                    PromptPanel.status("摘要请求已阻止：" + String(error?.message || error));
-                    Compression.finalizeRun();
-                    throw error;
+                if (typeof init?.body?.getReader === "function") {
+                    throw new Error("无法在不消耗请求流的情况下核对摘要");
                 }
+                const bodyText = typeof init?.body === "string" ? init.body :
+                    init?.body != null ? await new Response(init.body).text() : await input.clone().text();
+                const summary = RequestScope.prepare(bodyText,
+                    state.activeCompressionMarker, state.activeCompressionKeepRounds);
+                if (!summary) throw new Error("本次请求未包含有效的摘要任务标识");
+                recordSummaryRequest(url, summary);
+            } catch (error) {
+                PromptPanel.status("摘要请求已阻止：" + String(error?.message || error));
+                Compression.finalizeRun();
+                throw error;
             }
-            // No request reconstruction: preserve Google's exact native
-            // payload, including every recent conversation turn.
-            if (shouldLogGenerate) await logRequestPayload(request);
             let response;
             try {
                 response = await originalFetch(input, init);
@@ -439,10 +430,7 @@ const unsafeWindow = window;
                 throw error;
             }
 
-            if (shouldLogGenerate || shouldCaptureResolve) {
-                void logResponsePayload(request.url, response.clone());
-            }
-
+            if (state.compressionInProgress) void logResponsePayload(url, response.clone());
             return response;
         };
 
@@ -456,45 +444,17 @@ const unsafeWindow = window;
         }
     }
 
-    async function logRequestPayload(request) {
-        try {
-            const clonedRequest = request.clone();
-            const bodyText = await clonedRequest.text();
-            const headers = Object.fromEntries(clonedRequest.headers.entries());
-            rememberGoogleApiKey(headers, clonedRequest.url);
-
-            // Sensitive headers are never logged.
-            try {
-
-            } catch {
-
-            }
-
-            emitNetworkEvent(Config.EVENTS.REQUEST, {
-                url: clonedRequest.url,
-                headers,
-                bodyText
-            });
-        } catch (err) {
-            console.warn(Config.TAGS.NET, "Failed to read request body:", err);
-        }
+    function recordSummaryRequest(url, summary) {
+        CompactionTask.confirmFullHistory(Branching.getCurrentPromptId(),
+            state.activeCompressionMarker, summary);
+        PromptPanel.status("摘要请求包含全部 " + summary.transmittedRounds +
+            " 轮；最近 " + summary.recentRounds + " 轮原文仅在清理时保留");
+        emitNetworkEvent(Config.EVENTS.REQUEST, { url, bodyText: summary.bodyText });
     }
 
     async function logResponsePayload(url, response) {
         try {
             const bodyText = await response.text();
-            const parsed = safeParseJSON(bodyText);
-            maybeCaptureResolvedPromptThread(url, bodyText, parsed);
-
-
-            if (isTargetRequest(url, "RESOLVE")) {
-
-            } else if (parsed) {
-
-            } else {
-
-            }
-
             emitNetworkEvent(Config.EVENTS.RESPONSE, {
                 url,
                 status: response.status,
@@ -518,6 +478,7 @@ const unsafeWindow = window;
         function WrappedXHR() {
             const realXHR = new OriginalXHR();
             let monitored = false;
+            let summaryRequest = false;
             let requestUrl = null;
             const requestHeaders = {};
 
@@ -525,6 +486,8 @@ const unsafeWindow = window;
             realXHR.open = function (...args) {
                 const [, url] = args;
                 requestUrl = url || null;
+                summaryRequest = false;
+                for (const name of Object.keys(requestHeaders)) delete requestHeaders[name];
                 monitored = Boolean(url) && (isTargetRequest(url, "GENERATE") ||
                     isTargetRequest(url, "RESOLVE") || isTargetRequest(url, "UPDATE"));
                 if (monitored) {
@@ -535,8 +498,8 @@ const unsafeWindow = window;
 
             const originalSetRequestHeader = realXHR.setRequestHeader;
             realXHR.setRequestHeader = function (name, value) {
-                if (typeof name === "string") {
-                    requestHeaders[name] = value;
+                if (typeof name === "string" && /^x-goog-(?:api-key|authuser)$/i.test(name)) {
+                    requestHeaders[name.toLowerCase()] = value;
                     rememberGoogleApiKey(requestHeaders, resolveUrl(requestUrl));
                 }
                 return originalSetRequestHeader.apply(this, arguments);
@@ -546,51 +509,28 @@ const unsafeWindow = window;
             realXHR.send = function (body) {
                 if (monitored) {
                     const absoluteUrl = resolveUrl(requestUrl);
-                    let bodyText = bodyToText(body);
+                    rememberGoogleApiKey(requestHeaders, absoluteUrl);
                     if (isTargetRequest(absoluteUrl, "GENERATE") &&
                         state.compressionInProgress && state.activeCompressionMarker) {
                         try {
-                            const summary = RequestScope.prepare(bodyText,
+                            const summary = RequestScope.prepare(bodyToText(body),
                                 state.activeCompressionMarker, state.activeCompressionKeepRounds);
                             if (!summary) throw new Error("本次请求缺少有效的摘要任务标识");
-                            state.scopedCompression = summary;
-                            CompactionTask.confirmFullHistory(Branching.getCurrentPromptId(),
-                                state.activeCompressionMarker, summary);
-                            PromptPanel.status("摘要请求包含全部 " + summary.transmittedRounds +
-                                " 轮；最近 " + summary.recentRounds + " 轮原文仅在清理时保留");
+                            recordSummaryRequest(absoluteUrl, summary);
+                            summaryRequest = true;
                         } catch (error) {
                             PromptPanel.status("摘要请求已阻止：" + String(error?.message || error));
                             Compression.finalizeRun();
                             throw error;
                         }
                     }
-                    const headers = Object.keys(requestHeaders).length ? { ...requestHeaders } : null;
-                    rememberGoogleApiKey(headers, absoluteUrl);
-
-
-                    if (bodyText) {
-                        try {
-
-                        } catch {
-
-                        }
-                    } else {
-
-                    }
-
-                    emitNetworkEvent(Config.EVENTS.REQUEST, {
-                        url: absoluteUrl,
-                        headers,
-                        bodyText
-                    });
                 }
                 return originalSend.apply(this, arguments);
             };
 
             for (const eventName of ["error", "abort", "timeout"]) {
                 realXHR.addEventListener(eventName, () => {
-                    if (monitored &&
-                        isTargetRequest(resolveUrl(requestUrl), "GENERATE") &&
+                    if (summaryRequest &&
                         state.compressionInProgress) {
                         Compression.finalizeRun();
                         PromptPanel.status("Google 摘要请求中断，插件操作状态已释放");
@@ -607,18 +547,7 @@ const unsafeWindow = window;
                     SaveMonitor.record(realXHR.status, responseUrl);
                     return;
                 }
-                const parsed = safeParseJSON(realXHR.responseText);
-                maybeCaptureResolvedPromptThread(responseUrl, realXHR.responseText, parsed);
-
-
-                if (isTargetRequest(responseUrl, "RESOLVE")) {
-
-                } else if (parsed) {
-
-                } else {
-
-                }
-
+                if (!summaryRequest || !state.compressionInProgress) return;
                 emitNetworkEvent(Config.EVENTS.RESPONSE, {
                     url: responseUrl,
                     status: realXHR.status,
@@ -662,7 +591,7 @@ const unsafeWindow = window;
         }
         if (ArrayBuffer.isView(body)) {
             try {
-                return new TextDecoder().decode(body.buffer);
+                return new TextDecoder().decode(body);
             } catch {
                 return null;
             }
@@ -715,7 +644,6 @@ const unsafeWindow = window;
             state.activeCompressionSnippet = deriveSnippet(getCompressPrompt());
             state.activeCompressionMarker = task.marker;
             state.activeCompressionKeepRounds = task.keepRounds;
-            state.scopedCompression = null;
             state.compressionInProgress = true;
             state.compressionRequestPending = true;
             state.compressionResponsePending = false;
@@ -740,8 +668,6 @@ const unsafeWindow = window;
         },
 
         prepareRunContext() {
-            state.lastPromptHistory = null;
-            state.lastPromptHistoryUpdatedAt = 0;
             state.historyCapturePending = true;
             state.compressionRequestPending = false;
             state.compressionResponsePending = false;
@@ -757,23 +683,8 @@ const unsafeWindow = window;
                 return;
             }
 
-            if (isCompressionBody && state.historyCapturePending) {
-                state.historyCapturePending = false;
-                const payload = safeParseJSON(detail.bodyText);
-                if (payload) {
-                    state.lastPromptHistory = payload;
-                    state.lastPromptHistoryUpdatedAt = Date.now();
-                    log.net("Stored prompt history snapshot for compression", {
-                        ...describePromptHistory(payload)
-                    });
-                } else {
-                    log.net("Compression request detected but prompt history parse failed");
-                }
-            } else if (state.historyCapturePending && !isCompressionBody) {
-                log.net("Compression history capture pending, skipping non-compression request");
-            }
-
             if (isCompressionBody && state.compressionInProgress) {
+                state.historyCapturePending = false;
                 state.compressionRequestPending = false;
                 state.compressionResponsePending = true;
                 log.net("Compression GenerateContent request captured");
@@ -1208,70 +1119,6 @@ const RoundSplitter = Object.freeze({
         }
     }
 
-    async function getRebuildSourceTurns() {
-        const currentPromptId = Branching.getCurrentPromptId();
-        if (state.lastResolvedPromptThread?.length) {
-            if (!currentPromptId || !state.lastResolvedPromptId || state.lastResolvedPromptId === currentPromptId) {
-                const resolvedTurns = extractResolvedTurns(state.lastResolvedPromptThread);
-                assertSupportedEntries(state.lastResolvedPromptThread, resolvedTurns);
-                if (resolvedTurns.length) {
-                    log.net("Rebuilding conversation from resolved prompt thread", {
-                        promptId: state.lastResolvedPromptId,
-                        turnCount: resolvedTurns.length,
-                        updatedAt: state.lastResolvedPromptUpdatedAt
-                    });
-                    return resolvedTurns;
-                }
-            } else {
-                log.net("Resolved prompt thread does not match current prompt, skipping", {
-                    currentPromptId,
-                    resolvedPromptId: state.lastResolvedPromptId
-                });
-            }
-        }
-
-        const fetchedCapture = await ensureResolvedPromptThread(currentPromptId);
-        if (fetchedCapture?.entries?.length) {
-            const fetchedTurns = extractResolvedTurns(fetchedCapture.entries);
-            assertSupportedEntries(fetchedCapture.entries, fetchedTurns);
-            if (fetchedTurns.length) {
-                log.net("Rebuilding conversation from on-demand resolved prompt thread", {
-                    promptId: fetchedCapture.promptId,
-                    turnCount: fetchedTurns.length
-                });
-                return fetchedTurns;
-            }
-        }
-
-        if (!state.lastPromptHistory) {
-            return [];
-        }
-
-        log.net("Rebuilding conversation using stored GenerateContent history", {
-            summary: describePromptHistory(state.lastPromptHistory)
-        });
-        const fallback = extractTurns(state.lastPromptHistory);
-        if (fallback.some(turn => turn.role !== "user" && turn.role !== "model")) {
-            throw new Error("GenerateContent 历史包含未支持的消息角色");
-        }
-        return fallback;
-    }
-
-    async function ensureResolvedPromptThread(promptId) {
-        if (!promptId) {
-            return null;
-        }
-        if (state.lastResolvedPromptThread?.length && (!state.lastResolvedPromptId || state.lastResolvedPromptId === promptId)) {
-            return {
-                promptId: state.lastResolvedPromptId || promptId,
-                title: getResolvedPromptTitle(state.lastResolvedPromptRoot),
-                root: state.lastResolvedPromptRoot ? deepClone(state.lastResolvedPromptRoot) : null,
-                entries: state.lastResolvedPromptThread.map(entry => deepClone(entry))
-            };
-        }
-        return fetchResolvedPromptThread(promptId);
-    }
-
     async function fetchResolvedPromptThread(promptId) {
         const authHeader = await buildSapisidAuthHeader();
         if (!authHeader) {
@@ -1306,7 +1153,6 @@ const RoundSplitter = Object.freeze({
                 log.net("ResolveDriveResource fetch returned no reusable thread", { promptId });
                 return null;
             }
-            rememberResolvedPromptCapture(capture, "Fetched resolved prompt thread on demand");
             return capture;
         } catch (err) {
             log.net("ResolveDriveResource fetch threw", err);
@@ -1388,7 +1234,7 @@ const RoundSplitter = Object.freeze({
                 turns.push({
                     role,
                     text,
-                    entry: deepClone(entry)
+                    entry
                 });
             }
         }
@@ -1414,29 +1260,6 @@ const RoundSplitter = Object.freeze({
             }
         }
         return buffer;
-    }
-
-    function rememberResolvedPromptCapture(capture, label = "Captured resolved prompt thread") {
-        if (!capture?.entries?.length) {
-            return;
-        }
-        state.lastResolvedPromptThread = capture.entries.map(entry => deepClone(entry));
-        state.lastResolvedPromptRoot = Array.isArray(capture.root) ? deepClone(capture.root) : null;
-        state.lastResolvedPromptId = capture.promptId;
-        state.lastResolvedPromptUpdatedAt = Date.now();
-        log.net(label, describeResolvedPromptCapture(capture));
-    }
-
-    function maybeCaptureResolvedPromptThread(url, bodyText, parsed = null) {
-        if (!isTargetRequest(url, "RESOLVE") || typeof bodyText !== "string") {
-            return;
-        }
-        const payload = parsed || safeParseJSON(bodyText);
-        const capture = extractResolvedPromptThread(payload);
-        if (!capture?.entries?.length) {
-            return;
-        }
-        rememberResolvedPromptCapture(capture);
     }
 
     function collectPromptIds(value, matches = [], seen = new Set()) {
@@ -1485,8 +1308,9 @@ const RoundSplitter = Object.freeze({
         return {
             promptId: extractMutationPromptId(root),
             title: getResolvedPromptTitle(root),
-            root: deepClone(root),
-            entries: primaryThread.filter(Array.isArray).map(entry => deepClone(entry))
+            // The caller owns this fresh JSON parse. All consumers are read-only.
+            root,
+            entries: primaryThread.filter(Array.isArray)
         };
     }
 
@@ -2458,6 +2282,26 @@ const RoundSplitter = Object.freeze({
             return null;
         }
 
+        // Only the nearest preceding input can own this reply. Rebuilding
+        // the archive inventory here twice per deletion rereads the entire
+        // conversation and loses markers on virtualized inputs.
+        function belongsToTask(turns, reply, originals) {
+            const index = turns.indexOf(reply);
+            if (index < 0) return true;
+            for (let i = index - 1; i >= 0; i--) {
+                const candidate = turns[i];
+                const saved = originals.get(turnKey(candidate));
+                if (isPlaceholder(candidate)) {
+                    if (saved.role === "user") return Boolean(saved.taskId);
+                    continue;
+                }
+                const role = normalizeType(candidate);
+                if (role !== saved.role) return true;
+                if (role === "user") return Boolean(saved.taskId || temporaryTaskId(candidate));
+            }
+            return false;
+        }
+
         function hasFollowingReply(turns, turn) {
             const index = turns.indexOf(turn);
             if (index < 0) return true;
@@ -2499,7 +2343,7 @@ const RoundSplitter = Object.freeze({
             if (!sameOrder(liveTurns, originals)) {
                 return { deleted: false, reason: "消息列表或顺序发生变化", halt: true };
             }
-            if (type === "model" && pairedArchiveIds(liveTurns).has(id)) {
+            if (type === "model" && belongsToTask(liveTurns, turn, originals)) {
                 return { deleted: false, reason: "该模型回复属于插件压缩结果" };
             }
             if (isTask && temporaryTasks(liveTurns).some(task =>
@@ -2533,7 +2377,7 @@ const RoundSplitter = Object.freeze({
             if (Branching.getCurrentPromptId() !== promptId || liveTurn(id) !== turn ||
                 isPlaceholder(turn) || normalizeType(turn) !== type || (type !== "thought" && isProtectedTurn(turn)) ||
                 (type === "user" && hasFollowingReply(currentTurns, turn)) ||
-                (type === "model" && pairedArchiveIds(currentTurns).has(id)) ||
+                (type === "model" && belongsToTask(currentTurns, turn, originals)) ||
                 (turn.contains && !turn.contains(button)) || linkedMenu(button) !== panel ||
                 (panel.contains && !panel.contains(item))) {
                 return { deleted: false, reason: "菜单打开后消息或操作目标已变化" };
@@ -2617,7 +2461,8 @@ const RoundSplitter = Object.freeze({
                 return;
             }
             const originals = new Map((records || readTurns()).map((turn, index) =>
-                [turnKey(turn), { turn: turn[scanned] ? turn.node : turn, index, role: normalizeType(turn) }]));
+                [turnKey(turn), { turn: turn[scanned] ? turn.node : turn, index,
+                    role: normalizeType(turn), taskId: temporaryTaskId(turn) }]));
             if (records) PromptPanel.status("已检查全部 " + records.length + " 条消息，尚未删除。");
             if (!confirm(prompt)) return;
             checkSession(plan.promptId);
@@ -2809,36 +2654,16 @@ const RoundSplitter = Object.freeze({
                 UI.injectButton();
             });
 
-            const observer = new MutationObserver(() => {
-                UI.injectButton();
-            });
-
-            function startObserver() {
-                let attached = false;
-                for (const doc of UI.getCandidateDocuments()) {
-                    if (doc.body) {
-                        observer.observe(doc.body, { childList: true, subtree: true });
-                        attached = true;
-                    }
-                }
-                if (attached) {
-                    log.ui("MutationObserver for button injection started");
-                } else {
-                    log.ui("Document body not ready for observer");
-                }
-            }
-
-            if (document.readyState === "loading") {
-                document.addEventListener("DOMContentLoaded", startObserver, { once: true });
-            } else {
-                startObserver();
-            }
-
-            setInterval(() => UI.injectButton(), 2000);
+            // Streamed Markdown and virtual scrolling both mutate the entire
+            // chat subtree. Only reconcile the optional toolbar on a timer.
+            setInterval(() => {
+                if (!document.hidden && !document.getElementById(Config.UI.BUTTON_ID)) UI.injectButton();
+            }, 2000);
         },
 
         injectButton() {
-            if (!window.location.href.includes(Config.UI.TARGET_PATH)) return;
+            if (!window.location.href.includes(Config.UI.TARGET_PATH) ||
+                document.getElementById(Config.UI.BUTTON_ID)) return;
             for (const doc of UI.getCandidateDocuments()) {
                 if (doc.getElementById(Config.UI.BUTTON_ID)) return;
                 const toolbar = UI.findToolbar(doc);
@@ -3294,6 +3119,62 @@ const ComposerTools = (() => {
         return answer ? "本轮未检测到搜索记录" : "暂未检测到本轮回复";
     }
 
+    // A fixed-size local textarea keeps typing and IME updates out of the
+    // site's reactive composer. Only an explicit commit touches the draft.
+    function scratchpad(input, make, button) {
+        const popup = make("dialog");
+        popup.setAttribute("aria-label", "流畅输入");
+        const text = make("textarea");
+        text.setAttribute("aria-label", "待插入文字");
+        text.placeholder = "在这里输入，写完再一次性插入原草稿";
+        text.rows = 9;
+        text.spellcheck = false;
+        const note = make("p");
+        note.setAttribute("role", "status");
+        let route, before, composingText = false;
+        text.addEventListener("compositionstart", () => { composingText = true; });
+        text.addEventListener("compositionend", () => { composingText = false; });
+        for (const type of ["input","beforeinput","keydown","keypress","keyup","change","paste",
+            "compositionstart","compositionupdate","compositionend","click"]) {
+            popup.addEventListener(type, e => e.stopPropagation());
+        }
+        function reset() {
+            if (popup.open) popup.close();
+            text.value = "";
+            route = before = null;
+            composingText = false;
+        }
+        function open() {
+            if (route !== location.pathname) reset();
+            route = location.pathname;
+            before = input.value;
+            note.textContent = "插入到原草稿光标处，不自动发送。关闭可暂留，刷新或切换对话会清空。";
+            popup.showModal();
+            text.focus();
+        }
+        function apply() {
+            if (composingText || !text.value) return;
+            if (route !== location.pathname || before !== input.value) {
+                note.textContent = "会话或原草稿已变化，请先复制这里的文字。";
+                return;
+            }
+            // Restore the native focus before applying the one input event.
+            popup.close();
+            try {
+                insert(input, text.value);
+                reset();
+            } catch (error) {
+                note.textContent = String(error.message || error);
+                popup.showModal();
+                text.focus();
+            }
+        }
+        const actions = make("div", "", "actions");
+        actions.append(button("插入草稿", apply, "accent"), button("关闭", () => popup.close()));
+        popup.append(make("h2", "流畅输入"), text, note, actions);
+        return { popup, open, reset };
+    }
+
     function mount(input) {
         const doc = input.ownerDocument;
         const container = input.closest(".prompt-box-container, ms-prompt-box, ms-prompt-input-wrapper");
@@ -3440,8 +3321,9 @@ const ComposerTools = (() => {
         for (const event of ["keydown","keyup","keypress","click"]) {
             bar.addEventListener(event,e=>e.stopPropagation());
         }
-        bar.append(search,open,quick);
-        root.append(css,bar,notice,dialog);
+        const draft = scratchpad(input, make, button);
+        bar.append(search,open,button("流畅输入", draft.open),quick);
+        root.append(css,bar,notice,dialog,draft.popup);
         const row = container.querySelector(".textarea-row");
         container.insertBefore(host, row?.parentNode === container ? row : container.firstChild);
         const onInput = () => {
@@ -3455,16 +3337,17 @@ const ComposerTools = (() => {
         syncSearch();
         try {render();} catch {tell("常用提示词暂时无法读取");}
         return {
-            host,input,
+            host,input,ticks:0,
             refresh() {
                 if (location.pathname !== path) {
                     if (!path.endsWith("/new_chat")) watch = null;
                     path = location.pathname;
                     if (dialog.open) dialog.close();
+                    draft.reset();
                     notice.textContent = "";
                 }
                 syncSearch();
-                if (!watch || input.value || dialog.open) return;
+                if (!watch || input.value || dialog.open || draft.popup.open) return;
                 if (watch.path !== path) {
                     if (!watch.path.endsWith("/new_chat")) { watch = null; return; }
                     watch.path = path;
@@ -3477,6 +3360,7 @@ const ComposerTools = (() => {
                 else if (status.startsWith("已检测") || ++watch.idleChecks >= 30) watch = null;
             },
             unmount() {
+                draft.reset();
                 input.removeEventListener("input",onInput);
                 host.remove();
             }
@@ -3487,6 +3371,16 @@ const ComposerTools = (() => {
         if (!document.body || document.hidden) return;
         const inChat = /\/prompts\//.test(location.pathname);
         if (!inChat) watch = null;
+        // On a stable page avoid a whole-document selector and synchronous
+        // layout read every second. Revalidate at insertion and periodically
+        // in case another extension swaps the visible composer in place.
+        if (inChat && mounted?.host.isConnected && mounted.input.isConnected &&
+            mounted.input.closest(".prompt-box-container, ms-prompt-box, ms-prompt-input-wrapper") === mounted.host.parentNode &&
+            ++mounted.ticks < 10) {
+            mounted.refresh();
+            return;
+        }
+        if (mounted) mounted.ticks = 0;
         const input = inChat ? findInput(document) : null;
         if (mounted && (mounted.input !== input || !mounted.host.isConnected)) {
             mounted.unmount();
@@ -3505,7 +3399,7 @@ const ComposerTools = (() => {
         if (document.readyState === "loading") document.addEventListener("DOMContentLoaded",refresh,{once:true});
         else refresh();
     }
-    return Object.freeze({init, findInput, insert, searchStatus, SEARCH});
+    return Object.freeze({init, findInput, insert, searchStatus, scratchpad, SEARCH});
 })();
 
 const PromptPanel = (() => {

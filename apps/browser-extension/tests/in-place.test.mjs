@@ -1676,3 +1676,20 @@ test("cloud verification allows removed tools only after an actual tool deletion
     },true));
   }
 });
+
+test("a task marker added after confirmation protects an unmarked model response", async () => {
+  const x=longChat({count:8,onConfirm:turns=>{
+    turns[0].body="[[SUJIU_SCOPE_V2:abcd1234-0000]]";
+  }});
+  await x.compactor.manualCleanup();
+  assert.ok(!x.actions.includes("m0") && !x.actions.includes("u0"));
+  assert.ok(x.actions.includes("m2"));
+});
+
+test("a virtualized temporary prompt still protects an unmarked model response", async () => {
+  const x=longChat({count:15});
+  x.turns[0].body="[[SUJIU_SCOPE_V2:abcd1234-0000]]";
+  await x.compactor.manualCleanup();
+  assert.ok(!x.actions.includes("u0") && !x.actions.includes("m0"));
+  assert.ok(x.actions.includes("m3"));
+});

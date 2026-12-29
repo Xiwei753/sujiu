@@ -144,3 +144,62 @@ test("while native Stop is visible, the indicator waits without clicking any con
   assert.match(c.searchStatus(doc),/生成中/);
   assert.doesNotMatch(source,/\.click\(|\.submit\(|requestSubmit\(|new KeyboardEvent|fetch\(|XMLHttpRequest|\.innerHTML\s*=/);
 });
+
+function draftFixture(){
+  const {c,input,events}=setup("已有草稿");
+  const location={pathname:"/prompts/test"};
+  const local=vm.runInNewContext(source+"\nComposerTools",{location,state:{}});
+  const elements=[];
+  function make(tag,label) {
+    const listeners={};
+    const el={tag,label,value:"",open:false,append(){},focus(){},setAttribute(){},
+      addEventListener(name,fn){listeners[name]=fn;},listeners,
+      showModal(){this.open=true;},close(){this.open=false;}};
+    elements.push(el);
+    return el;
+  }
+  let apply;
+  const draft=local.scratchpad(input,make,(name,fn)=>{if(name==="插入草稿")apply=fn;});
+  draft.open();
+  return {draft,input,events,apply,location,text:elements.find(el=>el.tag==="textarea")};
+}
+
+test("typing 500 characters in the scratchpad updates the native composer only once on apply",()=>{
+  const {draft,input,events,apply,text}=draftFixture();
+  input.setSelectionRange(2,2);
+  for(let i=0;i<500;i++){
+    text.value+="字";
+    draft.popup.listeners.input({stopPropagation(){}});
+  }
+  assert.equal(input.value,"已有草稿");
+  assert.equal(events.length,0);
+  text.listeners.compositionstart();
+  apply();
+  assert.equal(events.length,0);
+  text.listeners.compositionend();
+  apply();
+  assert.equal(events.length,1);
+  assert.equal(input.value,"已有"+"字".repeat(500)+"草稿");
+  assert.equal(text.value,"");
+  assert.equal(draft.popup.open,false);
+});
+
+test("scratchpad keeps unsent text on an insertion error and refuses another chat or a changed draft",()=>{
+  const {draft,input,events,apply,text,location}=draftFixture();
+  text.value="暂存";
+  input.disabled=true;
+  apply();
+  assert.equal(draft.popup.open,true);
+  assert.equal(text.value,"暂存");
+  input.disabled=false;
+  input.value="改动";
+  apply();
+  assert.equal(text.value,"暂存");
+  input.value="已有草稿";
+  location.pathname="/prompts/other";
+  apply();
+  assert.equal(events.length,0);
+  draft.reset();
+  assert.equal(text.value,"");
+  assert.equal(draft.popup.open,false);
+});
