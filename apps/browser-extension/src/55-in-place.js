@@ -8,18 +8,21 @@
         const turnKey = turn => turn.id || turn;
         const liveTurn = key => typeof key === "string"
             ? document.getElementById(key) : key?.isConnected ? key : null;
+        const scanned = Symbol("scanned turn");
         const activity = "ms-thought-chunk, .thought-panel, ms-agent-activity-steps";
         const answerContent = "ms-text-chunk, ms-code-block, ms-cmark-node, .cmark-node, " +
             "ms-conversation-markdown, .markdown-content, ms-file-chunk, ms-image-chunk, " +
             "ms-audio-chunk, ms-video-chunk";
 
         function isPlaceholder(turn) {
+            if (turn[scanned]) return turn.unloaded;
             const spacer = turn.querySelector('.virtual-scroll-container > div[style*="height"]:empty');
             return spacer?.nodeType === 1 && !turn.querySelector(answerContent) && !turn.querySelector(activity);
         }
 
-        // Google reuses the same summary row for reasoning and real tools.
-        // Check every step. One search or unknown step vetoes the whole trace.
+        // Only traces in their own turn qualify. Never treat an opaque RPC
+        // entry, an error or a tool embedded in an answer as a standalone log.
+        const isTrace = role => role === "thought" || role === "toolTrace";
         function isThoughtStep(step) {
             const icons = [...step.querySelectorAll(".step-icon")];
             if (icons.length) return icons.every(icon => icon.textContent?.trim() === "psychology");
@@ -37,6 +40,7 @@
         }
 
         function normalizeType(turn) {
+            if (turn[scanned]) return turn.role;
             const container = turn.querySelector(".chat-turn-container");
             const raw = (turn.getAttribute("data-turn-type") ||
                 turn.getAttribute("data-turn-role") ||
@@ -44,7 +48,7 @@
                 container?.getAttribute?.("data-turn-role") || "").toLowerCase();
             if (raw === "user" || raw === "prompt" || container?.classList?.contains("user") ||
                 turn.querySelector('[data-turn-role="user" i], .user-chunk')?.nodeType === 1) return "user";
-            if (["tool", "search", "error", "function"].includes(raw)) return "unknown";
+            if (raw === "error") return "unknown";
             const host = turn.classList?.contains("thought-activity-host");
             if (host || raw === "thought" || turn.querySelector(activity)) {
                 // The expanded trace can itself render Markdown. Only content
@@ -63,18 +67,24 @@
                     }
                     if (CompactionTask.isProtectedMessage(outside)) return "model";
                 }
-                if (isPlaceholder(turn) ||
-                    turn.querySelector("ms-tool-call, ms-tool-result, " +
-                    "ms-function-call-chunk, ms-function-response-chunk, ms-search-grounding, " +
-                    "loading-indicator, .loading-indicator-container")?.nodeType === 1) return "unknown";
+                if (isPlaceholder(turn) || turn.querySelector("loading-indicator, " +
+                    ".loading-indicator-container, .status-running, .animate-shimmer")?.nodeType === 1) return "unknown";
                 const steps = [...(turn.querySelectorAll?.("ms-agent-activity-steps .step-item") || [])];
-                if (steps.some(step => !isThoughtStep(step))) return "unknown";
+                const tool = turn.querySelector("ms-tool-call, ms-tool-result, ms-function-call-chunk, " +
+                    "ms-function-response-chunk, ms-search-grounding")?.nodeType === 1;
+                if (tool && (host || turn.querySelector(activity))) return "toolTrace";
                 const rows = [...(turn.querySelectorAll?.(".tool-summary-row") || [])];
                 if (rows.some(row => !steps.includes(row.closest(".step-item")))) return "unknown";
-                if (steps.length) return "thought";
+                if (steps.length) {
+                    const others = steps.filter(step => !isThoughtStep(step));
+                    if (!others.length) return "thought";
+                    return others.every(step => [...step.querySelectorAll(".step-icon")].some(icon =>
+                        icon.textContent?.trim() && icon.textContent.trim() !== "psychology"))
+                        ? "toolTrace" : "unknown";
+                }
                 const header = turn.querySelector("ms-agent-activity-steps .steps-header");
                 const title = header?.getAttribute?.("aria-label") || header?.textContent || "";
-                if (host || raw === "thought" ||
+                if ((host && turn.querySelector(activity)) || raw === "thought" ||
                     /(?:\bthoughts?\b|\bthinking\b|思考|思维链)/i.test(title) ||
                     turn.querySelector("ms-thought-chunk, .thought-panel, " +
                         "ms-agent-activity-steps .thought-detail-text, ms-agent-activity-steps .thought-step")) {
@@ -83,6 +93,7 @@
                 // A generic agent activity can also be a tool or search log.
                 return "unknown";
             }
+            if (["tool", "search", "function"].includes(raw)) return "unknown";
             if (raw === "model" || raw === "text" || raw === "response") return "model";
             if (container?.classList?.contains("model") ||
                 container?.classList?.contains("render") ||
@@ -92,12 +103,13 @@
 
         // Explicit protection is independent of round-level archive guards.
         function isProtectedTurn(turn) {
+            if (turn[scanned]) return turn.protected;
             const role = normalizeType(turn);
             // Scope-tagged USER messages are the plugin's own temporary
             // inputs. They are never protected by their internal "sujiu"
             // token (or by archived history quoted in their body).
             if (role === "user" && temporaryTaskId(turn)) return false;
-            return (role === "user" || role === "model") &&
+            return (role === "user" || role === "model" || role === "toolTrace") &&
                 CompactionTask.isProtectedMessage(String(turn.textContent || ""));
         }
         function isArchiveReply(turn) {
@@ -115,6 +127,7 @@
         // The USER scope marker is a disposable plugin-generated task.
         // Only the MODEL memory marker denotes a persistent summary.
         function temporaryTaskId(turn) {
+            if (turn[scanned]) return turn.taskId;
             if (normalizeType(turn) !== "user") return null;
             const match = String(turn.textContent || "").match(
                 /\[\[SUJIU_SCOPE_V2:([a-z0-9-]{8,80})\]\]/i);
@@ -132,7 +145,7 @@
                     const candidate = turns[next];
                     const type = normalizeType(candidate);
                     if (type === "user") break;
-                    if (type !== "thought") replies.push(candidate);
+                    if (!isTrace(type) || isProtectedTurn(candidate)) replies.push(candidate);
                 }
                 // Any MODEL response following the explicit script task is
                 // potentially a precious summary, even when its marker was
@@ -206,8 +219,8 @@
             }
             const turns = extractResolvedTurns(capture.entries);
             // Native search/grounding and failed tool calls can contribute
-            // opaque entries. Thought-only cleanup does not modify them, so
-            // requiring a two-role transcript here would block valid chats.
+            // opaque entries. Requiring a two-role transcript here would
+            // block valid chats. Keep them for post-save diagnostics.
             if (!allowOpaque) assertSupportedEntries(capture.entries, turns);
             const inventory = archiveInventory(turns,
                 turn => turn.role === "model" && isThoughtOnlyTurn(turn) ?
@@ -237,9 +250,13 @@
             return inventory;
         }
 
-        function verifyProtectedMessages(before, after) {
-            if (JSON.stringify(before.protectedMessages) !==
-                JSON.stringify(after.protectedMessages)) {
+        function verifyProtectedMessages(before, after, removedTools = false) {
+            // Only relax the comparison for explicit tool roles after a
+            // confirmed tool deletion. Retain opaque rows and all dialogue.
+            const retained = inventory => inventory.protectedMessages.filter(([role, text]) =>
+                !removedTools || !["tool", "function", "search"].includes(role) ||
+                CompactionTask.isProtectedMessage(text));
+            if (JSON.stringify(retained(before)) !== JSON.stringify(retained(after))) {
                 throw new Error("Google 保存的普通对话或摘要记录与此前读取结果不一致");
             }
         }
@@ -289,7 +306,123 @@
             await sleep(80);
         }
 
+        // The outer turn survives virtual scrolling. Its children (including
+        // the message menu) can disappear as soon as the next turn loads.
+        // Keep only classification facts, scoped to this single operation.
+        let activeScan = null;
+
+        function describeTurn(turn, plan = {}) {
+            const unloaded = isPlaceholder(turn);
+            const role = normalizeType(turn);
+            const trace = Boolean(turn.classList?.contains("thought-activity-host") ||
+                turn.querySelector(activity) || isTrace(role));
+            return {
+                [scanned]: true, id: turnKey(turn), node: turn, role, trace, unloaded,
+                menu: !unloaded && hasIndependentDeleteMenu(turn),
+                protected: !unloaded && isProtectedTurn(turn),
+                taskId: unloaded ? null : temporaryTaskId(turn),
+                request: Boolean(plan.marker && turn.textContent?.includes(plan.marker)),
+                memory: Boolean(plan.memoryMarker && turn.textContent?.includes(plan.memoryMarker))
+            };
+        }
+
+        function stopScan() {
+            if (activeScan) activeScan.stopped = true;
+        }
+
+        function checkSession(promptId) {
+            if (activeScan?.stopped) throw new Error("已停止扫描，未删除消息");
+            if (Branching.getCurrentPromptId() !== promptId) throw new Error("会话已切换");
+        }
+
+        function rememberPosition(turn) {
+            let box = turn.parentElement;
+            while (box && !(box.scrollHeight > box.clientHeight &&
+                /auto|scroll/.test(getComputedStyle(box).overflowY))) box = box.parentElement;
+            box ||= document.scrollingElement;
+            if (!box) return () => {};
+            const top = box.scrollTop;
+            const bottom = box.scrollHeight - box.clientHeight - top < 4;
+            return () => { box.scrollTop = bottom ? box.scrollHeight : top; };
+        }
+
+        async function loadTurn(turn, key, promptId, index) {
+            if (!isPlaceholder(turn)) return;
+            for (let i = 0; i < 50 && turn.scrollIntoView; i++) {
+                checkSession(promptId);
+                if (liveTurn(key) !== turn || turnKey(turn) !== key) {
+                    throw new Error("扫描时消息节点已变化，请重新检查");
+                }
+                if (i === 0 || i === 20) {
+                    turn.scrollIntoView({ block: i ? "start" : "center", inline: "nearest", behavior: "instant" });
+                }
+                await sleep(50);
+                checkSession(promptId);
+                if (!isPlaceholder(turn)) {
+                    // Let Angular finish mounting the text and hover controls.
+                    await sleep(40);
+                    checkSession(promptId);
+                    if (!isPlaceholder(turn) && liveTurn(key) === turn) return;
+                }
+            }
+            throw new Error("第 " + (index + 1) + " 条消息仍未加载，无法核对 sujiu，已停止");
+        }
+
+        async function scanTurns(plan, inspect = false) {
+            const turns = readTurns();
+            if (!turns.some(isPlaceholder)) {
+                if (!inspect) await revealMenus(turns);
+                checkSession(plan.promptId);
+                if (!turns.some(isPlaceholder)) return null;
+            }
+            const keys = turns.map(turnKey);
+            const restore = rememberPosition(turns[0]);
+            const records = [];
+            activeScan = { stopped: false };
+            try {
+                for (let i = 0; i < turns.length; i++) {
+                    checkSession(plan.promptId);
+                    const turn = turns[i];
+                    if (i === 0 || isPlaceholder(turn)) {
+                        const progress = "正在加载并检查消息 " + (i + 1) + "/" + turns.length;
+                        PromptPanel.scanProgress?.(progress);
+                        PromptPanel.status(progress);
+                        await loadTurn(turn, keys[i], plan.promptId, i);
+                    }
+                    if (!inspect && !nativeTrigger(turn)) await revealMenus([turn]);
+                    checkSession(plan.promptId);
+                    const record = describeTurn(turn, plan);
+                    if (record.unloaded || record.id !== keys[i]) {
+                        throw new Error("第 " + (i + 1) + " 条消息在检查时发生变化，已停止");
+                    }
+                    records.push(record);
+                }
+                const current = readTurns();
+                if (current.length !== turns.length || current.some((t, i) =>
+                    t !== turns[i] || turnKey(t) !== keys[i])) {
+                    throw new Error("扫描期间聊天消息或顺序发生变化，请重新检查");
+                }
+                return records;
+            } finally {
+                activeScan = null;
+                PromptPanel.scanProgress?.("");
+                if (Branching.getCurrentPromptId() === plan.promptId) restore();
+            }
+        }
+
+        async function inspectAll() {
+            if (deleting) throw new Error("已有检查或清理操作正在进行");
+            deleting = true;
+            try {
+                const records = await scanTurns({ promptId: Branching.getCurrentPromptId() }, true);
+                return inspectCleanup(records);
+            } finally {
+                deleting = false;
+            }
+        }
+
         function hasIndependentDeleteMenu(turn) {
+            if (turn[scanned]) return turn.menu;
             return Boolean(nativeTrigger(turn));
         }
 
@@ -327,7 +460,7 @@
                     if (isModel) {
                         group.hasModel = true;
                         if (group.turns[0] &&
-                            normalizeType(group.turns[0]) === "thought" &&
+                            isTrace(normalizeType(group.turns[0])) &&
                             isProtectedTurn(turn)) {
                             group.kind = "memory";
                         }
@@ -370,7 +503,7 @@
             return pending;
         }
 
-        function planManualCleanup(keepRounds = Number(userSettings.keepRounds) || 8) {
+        function planManualCleanup(keepRounds = Number(userSettings.keepRounds) || 8, turns = readTurns()) {
             const promptId = Branching.getCurrentPromptId();
             if (!promptId || promptId === "new_chat") {
                 throw new Error("请先保存当前聊天");
@@ -378,7 +511,6 @@
             if (!Number.isSafeInteger(keepRounds) || keepRounds < 1 || keepRounds > 100) {
                 throw new Error("保留轮数必须是 1 到 100 的整数");
             }
-            const turns = readTurns();
             const groups = collectGroups(turns);
             const regular = groups.filter(group =>
                 group.kind !== "memory" && group.kind !== "opaque");
@@ -391,7 +523,7 @@
                 isArchiveGroup(group) ? [] : [index]);
             const hasOldArchiveThoughts = groups.some(group =>
                 (group.kind === "memory" || isArchiveGroup(group)) && group.turns.some(turn =>
-                    normalizeType(turn) === "thought" && hasIndependentDeleteMenu(turn)));
+                    isTrace(normalizeType(turn)) && !isProtectedTurn(turn) && hasIndependentDeleteMenu(turn)));
             const hasTemporaryTasks = safeDisposablePrompts(turns).length > 0;
             if (chatIndices.length <= keepRounds &&
                 !hasOldArchiveThoughts && !hasTemporaryTasks) {
@@ -418,13 +550,12 @@
             if (deleting) return;
             // This path is independent of compression / task markers.
             // A user may clear old history without producing any summary.
-            const plan = planManualCleanup();
-            return commit(plan);
+            return commit({ manual: true, prepareHistory: true,
+                promptId: Branching.getCurrentPromptId(), recentRounds: Number(userSettings.keepRounds) || 8 });
         }
 
-        // All independently deletable Thinking blocks are eligible, including
-        // those in recent ordinary rounds, summaries, tool/error messages.
-        // No dialogue grouping is needed; unknown tool nodes remain opaque.
+        // Standalone thought and tool activities are eligible in all rounds.
+        // Unknown nodes remain opaque even if a menu is present.
         function planThoughtCleanup() {
             const promptId = Branching.getCurrentPromptId();
             if (!promptId || promptId === "new_chat") {
@@ -469,9 +600,9 @@
         }
 
         function preflightDom(plan, savedInventory = null) {
-            const turns = readTurns();
-            // Thinking cleanup is independent of the dialogue structure:
-            // tool calls, search results and failed replies are preserved.
+            const turns = plan.records || readTurns();
+            // Activity cleanup is independent of the dialogue structure:
+            // include standalone tool traces, never answers or unclassified rows.
             if (plan.thoughtOnly) {
                 if (turns.length !== plan.domIds.length ||
                     turns.some((turn, index) =>
@@ -484,13 +615,14 @@
                 const deletable = [];
                 let skippedThoughts = 0;
                 for (const turn of turns) {
-                    if (normalizeType(turn) !== "thought") continue;
+                    if (!isTrace(normalizeType(turn)) || isProtectedTurn(turn)) continue;
                     if (hasIndependentDeleteMenu(turn)) deletable.push(turn);
                     else skippedThoughts++;
                 }
+                const toolCount = deletable.filter(t => normalizeType(t) === "toolTrace").length;
                 const temporary = temporaryTasks(turns);
                 const disposablePrompts = safeDisposablePrompts(turns);
-                // Delete standalone Thinking and only truly orphaned
+                // Delete standalone activities and only truly orphaned
                 // plugin USER requests. A paired MODEL is never targeted.
                 deletable.push(...disposablePrompts);
                 const targetIds = deletable.map(turnKey);
@@ -500,7 +632,7 @@
                 }
                 const targets = new Set(targetIds);
                 return {
-                    thoughtOnly: true, targetIds,
+                    thoughtOnly: true, targetIds, toolCount,
                     protectedIds: turns.filter(turn => !targets.has(turnKey(turn)))
                         .map(turnKey),
                     protectedSummaryCount: turns.filter(isProtectedTurn).length,
@@ -545,9 +677,10 @@
             if (plan.marker && plan.memoryMarker) {
                 const latest = regular[regular.length - 1];
                 if (!latest || !isArchiveRequest(latest.turns[0]) ||
-                    !String(latest.turns[0].textContent || "").includes(plan.marker) ||
+                    !(latest.turns[0][scanned] ? latest.turns[0].request :
+                        String(latest.turns[0].textContent || "").includes(plan.marker)) ||
                     !latest.turns.some(turn => getRole(turn) === "model" &&
-                        String(turn.textContent || "").includes(plan.memoryMarker))) {
+                        (turn[scanned] ? turn.memory : String(turn.textContent || "").includes(plan.memoryMarker)))) {
                     throw new Error("最新摘要的永久记忆标识缺失，已拒绝任何删除");
                 }
             }
@@ -591,7 +724,7 @@
             for (const group of groups) {
                 if (!isArchiveGroup(group) && group.kind !== "memory") continue;
                 for (const turn of group.turns) {
-                    if (getRole(turn) !== "thought") continue;
+                    if (!isTrace(getRole(turn)) || isProtectedTurn(turn)) continue;
                     if (hasIndependentDeleteMenu(turn)) {
                         targetTurns.push(turn);
                     } else {
@@ -621,7 +754,7 @@
             const deletedUserCount = targetTurns.filter(turn => getRole(turn) === "user").length;
             const deletedOldRounds = olderIndices.filter(i => !pinned.has(i)).length - skippedRounds;
             return {
-                targetIds,
+                targetIds, toolCount: targetTurns.filter(t => getRole(t) === "toolTrace").length,
                 protectedIds: protectedTurns.map(turnKey),
                 deletedUserCount, deletedOldRounds, skippedRounds, pinnedCount: pinned.size,
                 protectedSummaryCount: turns.filter(isProtectedTurn).length,
@@ -688,7 +821,17 @@
             return false;
         }
 
-        async function deleteOne(id, thoughtOnly = false) {
+        function sameOrder(turns, originals) {
+            let last = -1;
+            for (const turn of turns) {
+                const original = originals.get(turnKey(turn));
+                if (original?.turn !== turn || original.index <= last) return false;
+                last = original.index;
+            }
+            return true;
+        }
+
+        async function deleteOne(id, thoughtOnly, originals) {
             const turn = liveTurn(id);
             if (!turn || !turn.isConnected) {
                 return { deleted: false, reason: "目标消息已不在页面" };
@@ -697,16 +840,18 @@
             if (isPlaceholder(turn)) return { deleted: false, reason: "原文未加载，无法核对 sujiu" };
             if (type === "unknown") return { deleted: false, reason: "消息类型不明确" };
             const isTask = Boolean(temporaryTaskId(turn));
-            if (thoughtOnly && type !== "thought" && !isTask) {
+            if (thoughtOnly && !isTrace(type) && !isTask) {
                 return { deleted: false, reason: "目标已变为其他消息类型" };
             }
-            // Thinking still deletes, regardless of any marker in its text.
+            // Pure thoughts are disposable. Search/tool logs may carry a marker.
             if (type !== "thought" && isProtectedTurn(turn)) {
                 return { deleted: false, reason: "消息包含 sujiu 保护标记" };
             }
             const liveTurns = readTurns();
-            const archiveIds = pairedArchiveIds(liveTurns);
-            if (type === "model" && archiveIds.has(id)) {
+            if (!sameOrder(liveTurns, originals)) {
+                return { deleted: false, reason: "消息列表或顺序发生变化", halt: true };
+            }
+            if (type === "model" && pairedArchiveIds(liveTurns).has(id)) {
                 return { deleted: false, reason: "该模型回复属于插件压缩结果" };
             }
             if (isTask && temporaryTasks(liveTurns).some(task =>
@@ -725,17 +870,22 @@
                 await revealMenus([turn]);
                 button = nativeTrigger(turn);
             }
-            if (!button || !turn.isConnected || liveTurn(id) !== turn) {
+            if (!button || !turn.isConnected || liveTurn(id) !== turn ||
+                Branching.getCurrentPromptId() !== promptId) {
                 return { deleted: false, reason: "没有独立删除菜单" };
             }
             button.click();
             const match = await findNativeDeleteItem(button);
             if (!match) return { deleted: false, reason: "无法确认原生菜单或唯一的单条删除选项" };
             const { item, panel } = match;
+            const currentTurns = readTurns();
+            if (!sameOrder(currentTurns, originals)) {
+                return { deleted: false, reason: "菜单打开后消息列表或顺序发生变化", halt: true };
+            }
             if (Branching.getCurrentPromptId() !== promptId || liveTurn(id) !== turn ||
                 isPlaceholder(turn) || normalizeType(turn) !== type || (type !== "thought" && isProtectedTurn(turn)) ||
-                (type === "user" && hasFollowingReply(readTurns(), turn)) ||
-                (type === "model" && pairedArchiveIds(readTurns()).has(id)) ||
+                (type === "user" && hasFollowingReply(currentTurns, turn)) ||
+                (type === "model" && pairedArchiveIds(currentTurns).has(id)) ||
                 (turn.contains && !turn.contains(button)) || linkedMenu(button) !== panel ||
                 (panel.contains && !panel.contains(item))) {
                 return { deleted: false, reason: "菜单打开后消息或操作目标已变化" };
@@ -753,8 +903,10 @@
                 PromptPanel.status("已有清理操作正在进行");
                 return;
             }
-            const plan = selectedPlan || pending;
+            let plan = selectedPlan || pending;
             if (!plan) throw new Error("请先读取摘要或使用「直接清理旧历史」");
+            if (!plan.promptId || plan.promptId === "new_chat") throw new Error("请先保存当前聊天");
+            let restore;
             // Acquire before *any* asynchronous preflight. All failures,
             // cancelled confirmations, and unknown tool records release it.
             deleting = true;
@@ -779,12 +931,15 @@
                     "native DOM protections", String(error?.message || error));
             }
             if (Branching.getCurrentPromptId() !== plan.promptId) throw new Error("会话已切换");
-            await revealMenus(readTurns());
-            if (Branching.getCurrentPromptId() !== plan.promptId) throw new Error("会话已切换");
+            const records = await scanTurns(plan);
+            checkSession(plan.promptId);
+            if (plan.prepareHistory) plan = planManualCleanup(plan.recentRounds, records || readTurns());
+            if (records) plan = { ...plan, records };
             const preview = preflightDom(plan);
             const prompt = plan.thoughtOnly
-                ? "清理全部思维链：准备删除 " + preview.items +
-                    " 条思维链或素酒临时摘要指令。普通对话、联网搜索与工具记录、模型回复、" +
+                ? "准备删除 " + (preview.items - preview.toolCount - preview.deletedUserCount) +
+                    " 条纯思考、" + preview.toolCount + " 条含搜索或工具记录的独立活动、" +
+                    preview.deletedUserCount + " 条孤立临时指令。普通对话、模型回复、" +
                     preview.protectedSummaryCount + " 条带保护标识的消息都会保留。" +
                     (preview.skippedThoughts ? "另有 " + preview.skippedThoughts +
                         " 个没有独立删除菜单的思考块将跳过。" : "") +
@@ -794,7 +949,8 @@
                 : (plan.manual ? "手动清理（无需摘要）：准备删除 " : "准备一次性清理 ") +
                 preview.deletedOldRounds + " 轮旧历史" +
                 "，保护 " + preview.protectedSummaryCount + " 条带保护标识的消息" +
-                "，清理压缩思维链及没有模型回复的临时指令。" +
+                "，清理压缩思维链及没有模型回复的临时指令。含搜索或工具记录的独立活动共删除 " +
+                preview.toolCount + " 条。" +
                 (preview.skippedPrompts ? "另有 " + preview.skippedPrompts +
                     " 条带模型回复或无删除菜单的临时输入会保留。" : "") +
                 (preview.skippedRounds ? "有 " + preview.skippedRounds +
@@ -807,15 +963,18 @@
             if (!preview.items) {
                 PromptPanel.status(plan.thoughtOnly ?
                     (preview.skippedThoughts ? "识别到 " + preview.skippedThoughts +
-                        " 个独立思考块，但未找到可确认的消息菜单。" : "未识别到独立思考块，混合正文或工具的记录会保留。") +
+                        " 个独立思考块，但未找到可确认的消息菜单。" : "没有可单独清理的活动块，含正文或保护标记的记录会保留。") +
                         "可点「检查清理功能」查看详情。" :
                     "没有可删除的旧对话或独立思考块。带保护标识的消息均已保留。");
                 return;
             }
-            const originals = new Map(readTurns().map(turn =>
-                [turnKey(turn), { turn, role: normalizeType(turn) }]));
+            const originals = new Map((records || readTurns()).map((turn, index) =>
+                [turnKey(turn), { turn: turn[scanned] ? turn.node : turn, index, role: normalizeType(turn) }]));
+            if (records) PromptPanel.status("已检查全部 " + records.length + " 条消息，尚未删除。");
             if (!confirm(prompt)) return;
-            let processed = 0;
+            checkSession(plan.promptId);
+            restore = rememberPosition(readTurns()[0]);
+            let processed = 0, removedTools = false;
             const saveBaseline = SaveMonitor.attempts;
             let lastDeletionStartedAt = 0;
             try {
@@ -828,19 +987,26 @@
                     }
                     const original = originals.get(id);
                     const current = liveTurn(id);
-                    if (current && (original?.turn !== current || normalizeType(current) !== original.role)) {
+                    if (current && original?.turn === current && isPlaceholder(current)) {
+                        await loadTurn(current, id, plan.promptId, original.index);
+                    }
+                    checkSession(plan.promptId);
+                    if (current && (original?.turn !== current || liveTurn(id) !== current ||
+                        normalizeType(current) !== original.role)) {
                         throw new Error("消息节点或类型发生变化，已停止清理");
                     }
                     const attemptStartedAt = Date.now();
                     let result;
                     try {
-                        result = await deleteOne(id, Boolean(plan.thoughtOnly));
+                        result = await deleteOne(id, Boolean(plan.thoughtOnly), originals);
                     } catch (error) {
                         result = { deleted: false,
                             reason: String(error?.message || error) };
                     }
+                    if (result?.halt) throw new Error(result.reason);
                     if (result?.deleted) {
                         processed++;
+                        if (original.role === "toolTrace") removedTools = true;
                         lastDeletionStartedAt = attemptStartedAt;
                     } else {
                         skipped++;
@@ -871,8 +1037,8 @@
                 // its review plan is no longer actionable. Clear only that
                 // stale plan; the MODEL archive remains in the conversation.
                 if (pending?.marker && ![...document.querySelectorAll("ms-chat-turn")]
-                    .some(turn => normalizeType(turn) === "user" &&
-                        String(turn.textContent || "").includes(pending.marker))) {
+                    .some(turn => isPlaceholder(turn) || (normalizeType(turn) === "user" &&
+                        String(turn.textContent || "").includes(pending.marker)))) {
                     pending = null;
                     PromptPanel.showCompactionReview(null);
                 }
@@ -899,7 +1065,7 @@
                         try {
                             verifyArchiveInventory(savedInventory, afterInventory);
                             if (plan.thoughtOnly) {
-                                verifyProtectedMessages(savedInventory, afterInventory);
+                                verifyProtectedMessages(savedInventory, afterInventory, removedTools);
                             }
                         } catch (error) {
                             verificationNotice = " 云端保存记录发生变化，请刷新核对：" +
@@ -936,30 +1102,31 @@
                 // fails before the user sees a confirmation dialog.
                 deleting = false;
                 state.branchInProgress = false;
+                if (restore && Branching.getCurrentPromptId() === plan.promptId) restore();
             }
         }
 
-        function inspectCleanup() {
-            const turns = [...document.querySelectorAll("ms-chat-turn")];
-            const counts = { user: 0, model: 0, thought: 0, unknown: 0 };
-            let menus = 0, thoughtMenus = 0, activities = 0, marked = 0, placeholders = 0;
+        function inspectCleanup(records = null) {
+            const turns = records || [...document.querySelectorAll("ms-chat-turn")].map(t => describeTurn(t));
+            const counts = { user: 0, model: 0, thought: 0, toolTrace: 0, unknown: 0 };
+            let menus = 0, thoughtMenus = 0, activities = 0, marked = 0, placeholders = 0, mixed = 0;
             const missing = { user: 0, model: 0 };
             for (const turn of turns) {
-                const role = normalizeType(turn);
-                counts[role]++;
-                if (isProtectedTurn(turn)) marked++;
-                if (isPlaceholder(turn)) placeholders++;
-                if (turn.querySelector(activity)) activities++;
-                if (nativeTrigger(turn)) {
+                const { role, trace, menu, unloaded } = turn;
+                if (trace) activities++;
+                if (unloaded) { placeholders++; continue; }
+                if (trace && !isTrace(role)) mixed++;
+                if (role !== "unknown" || !trace) counts[role]++;
+                if (turn.protected) marked++;
+                if (menu) {
                     menus++;
-                    if (role === "thought") thoughtMenus++;
-                } else if (role === "user" || role === "model") {
-                    missing[role]++;
-                }
+                    if (isTrace(role)) thoughtMenus++;
+                } else if (role === "user" || role === "model") missing[role]++;
             }
             return "页面消息 " + turns.length + "，输入 " + counts.user + "，回复 " + counts.model +
                 "，独立思考 " + counts.thought + "，其他 " + counts.unknown +
-                "。活动块 " + activities + "，消息菜单 " + menus + "，思考菜单 " + thoughtMenus +
+                "。活动块 " + activities + "，含工具活动 " + counts.toolTrace + "，含正文或类型不明 " + mixed +
+                "，消息菜单 " + menus + "，活动菜单 " + thoughtMenus +
                 "，sujiu 保护 " + marked + "。缺菜单的输入 " + missing.user + "，回复 " + missing.model +
                 "，未加载原文 " + placeholders + "。仅检查当前页面，未操作菜单。";
         }
@@ -973,7 +1140,7 @@
 
         return Object.freeze({
             stage, commit, manualCleanup, planManualCleanup,
-            cleanupThoughts, planThoughtCleanup, inspectCleanup, cancel,
+            cleanupThoughts, planThoughtCleanup, inspectCleanup, inspectAll, stopScan, cancel,
             collectGroups, preflightDom, archiveInventory,
             verifyArchiveInventory, verifyProtectedMessages,
             get pending() { return pending; }

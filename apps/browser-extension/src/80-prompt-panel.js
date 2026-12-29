@@ -24,6 +24,12 @@ const PromptPanel = (() => {
       const el = root?.querySelector('[data-role="status"]');
       if (el) el.textContent = String(message);
     }
+    function scanProgress(message) {
+      const button = root?.querySelector('[data-action="stop-scan"]');
+      if (!button) return;
+      button.hidden = !message;
+      button.textContent = message ? message + " · 停止扫描" : "";
+    }
     function mount() {
       if (document.getElementById("sujiu-aistudio-host")) return;
       // At document-start the body may not exist yet; wait for it rather
@@ -88,6 +94,8 @@ const PromptPanel = (() => {
         line(action("直接清理旧历史", "cleanup-history")),
         line(action("清理全部思维链", "cleanup-thoughts")),
         line(action("检查清理功能", "inspect-cleanup")),
+        make("button", { type: "button", "data-action": "stop-scan", hidden: true }),
+        make("p", { className: "hint", text: "长会话会自动滚动加载。检查只统计消息，清理需另行确认。清理全部思维链也会删除独立的搜索和工具活动，保留同条正文。" }),
         make("p", { className: "hint", text: "保护消息只需在正文写 sujiu 五个字母（不区分大小写）。模型压缩摘要也会带 sujiu。思维链仍可单独清理。" }),
         make("p", { className: "hint", text: "素酒自动发送的 SUJIU_SCOPE_V2 是临时任务。任务没有模型回复时可以清理；已有模型摘要的任务暂时保留，避免 Google 原生删除连带误删模型摘要。清理旧历史按最近完整轮数计算。" }),
         make("div", { id: "inplace-review", hidden: true }, [
@@ -290,7 +298,11 @@ const PromptPanel = (() => {
         }
         if (action === "recover-summary") await Compression.recover();
         if (action === "stop-tracking") Compression.stopTracking();
-        if (action === "inspect-cleanup") status(InPlaceCompaction.inspectCleanup());
+        if (action === "stop-scan") InPlaceCompaction.stopScan();
+        if (action === "inspect-cleanup") {
+          try { status(await InPlaceCompaction.inspectAll()); }
+          catch (error) { status("检查未完成：" + String(error?.message || error)); }
+        }
         if (action === "cleanup-history") {
           try { await InPlaceCompaction.manualCleanup(); }
           catch (error) {
@@ -327,5 +339,5 @@ const PromptPanel = (() => {
       console.info("[Sujiu AI Studio] tool panel mounted");
       render();
     }
-    return { mount, status, showCompactionReview };
+    return { mount, status, scanProgress, showCompactionReview };
   })();

@@ -46,14 +46,14 @@ function context(turns, overrides = {}) {
     extractResolvedEntryText: entry => entry[0] || "",
     isThoughtOnlyTurn: turn => turn?.role === "model" && turn?.entry?.[19] === 1,
     assertSupportedEntries() {},
-    confirm() {
+    confirm(prompt) {
       confirmationCalls++;
-      overrides.onConfirm?.();
+      overrides.onConfirm?.(prompt);
       return Boolean(overrides.confirmResult);
     },
     PointerEvent: class { constructor() {} },
     MouseEvent: class { constructor() {} },
-    setTimeout,
+    setTimeout: overrides.setTimeout || setTimeout,
     Promise
   };
   ctx.RoundSplitter = vm.runInNewContext(roundsSource + "\nRoundSplitter", {});
@@ -684,14 +684,14 @@ test("thought-only commit checks preserved cloud replies after native autosave",
   const code = source.slice(source.indexOf("async function commit("),source.indexOf("function cancel()"));
   assert.match(code,/savedInventory = await readSavedArchiveInventory\(\s*plan.promptId, Boolean\(plan.thoughtOnly\)\)/);
   assert.match(code,/const afterInventory = await readSavedArchiveInventory\(\s*plan.promptId, Boolean\(plan.thoughtOnly\)\)/);
-  assert.match(code,/if \(plan.thoughtOnly\) \{\s*verifyProtectedMessages\(savedInventory, afterInventory\)/);
+  assert.match(code,/if \(plan.thoughtOnly\) \{\s*verifyProtectedMessages\(savedInventory, afterInventory, removedTools\)/);
   assert.match(code,/const preview = preflightDom\(plan\)/);
 });
 
 test("native delete rechecks a thought node before clicking the destructive menu", () => {
   const code = source.slice(source.indexOf("async function deleteOne("),source.indexOf("async function commit("));
-  assert.match(code,/if \(thoughtOnly && type !== "thought" && !isTask\)/);
-  assert.match(source,/await deleteOne\(id, Boolean\(plan.thoughtOnly\)\)/);
+  assert.match(code,/if \(thoughtOnly && !isTrace\(type\) && !isTask\)/);
+  assert.match(source,/await deleteOne\(id, Boolean\(plan.thoughtOnly\), originals\)/);
 });
 
 test("thinking cleanup ignores unknown search/tool nodes and failed generations", () => {
@@ -1348,7 +1348,7 @@ test("new role attributes, collapsed thinking and overflow controls outside the 
   assert.deepEqual(Array.from(c.preflightDom(c.planManualCleanup(1)).targetIds),["m","t","u"]);
   turns[2].textContent = "private text SuJiU previous memory";
   assert.deepEqual(Array.from(c.preflightDom(c.planManualCleanup(1)).targetIds),["t"]);
-  assert.match(c.inspectCleanup(), /思考菜单 1，sujiu 保护 1/);
+  assert.match(c.inspectCleanup(), /活动菜单 1，sujiu 保护 1/);
   assert.doesNotMatch(c.inspectCleanup(), /private text/);
 });
 
@@ -1494,7 +1494,7 @@ test("December summary rows with only psychology icons or thought details are de
   }
 });
 
-test("search, mixed steps and unidentified activities cannot be deleted as thoughts", () => {
+test("standalone tool and mixed activities are included, unidentified steps are not", () => {
   const turns = [mockTurn("u","user"),
     activityTurn("search",[{icons:["search"],detail:true}]),
     activityTurn("mixed",[{icons:["psychology"]},{icons:["travel_explore"]}]),
@@ -1502,7 +1502,11 @@ test("search, mixed steps and unidentified activities cannot be deleted as thoug
     activityTurn("unknown",[{icons:[]}]),
     mockTurn("answer","model")];
   const {compactor:c}=context(turns);
-  assert.deepEqual(Array.from(c.preflightDom(c.planThoughtCleanup()).targetIds),[]);
+  const preview = c.preflightDom(c.planThoughtCleanup());
+  assert.deepEqual(Array.from(preview.targetIds),["search","mixed","two-icons"]);
+  assert.equal(preview.toolCount,3);
+  turns[1].textContent="sUjIu";
+  assert.deepEqual(Array.from(c.preflightDom(c.planThoughtCleanup()).targetIds),["mixed","two-icons"]);
 });
 
 test("a missing input or reply menu preserves the entire affected round without shifting recent N", () => {
@@ -1536,4 +1540,139 @@ test("a virtualized thought host with no rendered content is never clicked", () 
   const {compactor:c}=context([turn]);
   assert.equal(c.preflightDom(c.planThoughtCleanup()).items,0);
   assert.match(c.inspectCleanup(),/未加载原文 1/);
+});
+
+// A stable outer node for every message, but only eight sets of children.
+// Moving the viewport removes text AND the native menu from the old ones.
+function longChat({ count = 95, onScroll, onConfirm } = {}) {
+  const turns = [], actions = [], prompts = [];
+  const box = {scrollTop: 400, clientHeight: 100, scrollHeight: 2000};
+  let active, scrolls = 0;
+  const panel = {isConnected:true, querySelectorAll:()=>[{
+    textContent:"Delete message", click() {
+      assert.ok(active.visible);
+      actions.push(active.id);
+      active.isConnected = false;
+      turns.splice(turns.indexOf(active),1);
+    }
+  }]};
+  for (let i = 0; i < count; i++) {
+    const u = mockTurn("u"+i,"user"), m = mockTurn("m"+i,"model");
+    const a = activityTurn("a"+i, i % 2 === 0 ? [{icons:["psychology"]}] :
+      [{icons:["psychology"]},{icons:["search"]}]);
+    a.classList.contains = name => name === "thought-activity-host";
+    if (i === 1) m.textContent = "archived SuJiU";
+    turns.push(u,a,m);
+  }
+  const start = new Set(turns.slice(-12).filter(t=>t.id.startsWith("a")).concat(
+    turns.filter(t=>t.id.startsWith("u")).slice(-3),turns.at(-1)));
+  for (const t of turns) {
+    t.visible = start.has(t);
+    t.body = t.textContent;
+    Object.defineProperty(t,"textContent",{get:()=>t.visible ? t.body : ""});
+    const button = {
+      click() { assert.ok(t.visible); active=t; },
+      getAttribute(key) {
+        return key==="aria-label" ? "Open options" : key==="aria-controls" ? "panel" :
+          key==="aria-expanded" && active===t ? "true" : null;
+      }
+    };
+    const one=t.querySelector, all=t.querySelectorAll;
+    t.querySelector = s => !t.visible ? (s.includes(":empty") ? {nodeType:1} : null) :
+      s.includes("ms-chat-turn-options") ? button : one(s);
+    t.querySelectorAll = s => !t.visible ? [] :
+      s.includes("button") ? [button] : all?.(s) || [];
+    t.scrollIntoView = () => {
+      scrolls++;
+      box.scrollTop = turns.indexOf(t) * 10;
+      const offset = Math.max(0,turns.indexOf(t)-2);
+      turns.forEach((v,i)=>{v.visible=i>=offset && i<offset+8;});
+      onScroll?.(t,turns,scrolls);
+    };
+  }
+  const x = context(turns,{confirmResult:true,setTimeout: fn=>queueMicrotask(fn),
+    onConfirm: prompt => { prompts.push(prompt); onConfirm?.(turns); },
+    document:{
+      scrollingElement:box,
+      querySelectorAll:s=>s==="ms-chat-turn"?turns:[],
+      getElementById:id=>id==="panel"?panel:turns.find(t=>t.id===id)
+    },
+    SaveMonitor:{attempts:0,async waitForNativeSave(){return {ok:true,observed:true,status:200,attempts:1};}}
+  });
+  return {...x,turns,actions,prompts,box,get scrolls(){return scrolls;}};
+}
+
+test("285 slots, eight mounted menus: scan all without opening menus and revisit each independent activity", async () => {
+  const x=longChat();
+  const initial=x.compactor.inspectCleanup();
+  assert.match(initial,/独立思考 2，/);
+  assert.match(initial,/活动块 95，含工具活动 2/);
+  assert.match(initial,/消息菜单 8，活动菜单 4/);
+  assert.match(initial,/未加载原文 277/);
+  const report=await x.compactor.inspectAll();
+  assert.match(report,/页面消息 285，输入 95，回复 95，独立思考 48/);
+  assert.match(report,/活动块 95，含工具活动 47/);
+  assert.match(report,/消息菜单 285，活动菜单 95，sujiu 保护 1/);
+  assert.match(report,/未加载原文 0/);
+  assert.equal(x.box.scrollTop,400);
+  assert.deepEqual(x.actions,[]);
+  assert.deepEqual(x.prompts,[]);
+  assert.ok(x.scrolls>1 && x.scrolls<95);
+  await x.compactor.cleanupThoughts();
+  assert.match(x.prompts[0],/48 条纯思考、47 条含搜索或工具记录/);
+  assert.deepEqual(x.actions,Array.from({length:95},(_,i)=>"a"+i));
+  assert.equal(x.turns.length,190);
+  assert.equal(x.box.scrollTop,400);
+});
+
+test("long history uses loaded sujiu metadata and recent N even after their nodes unload", async () => {
+  const x=longChat();
+  await x.compactor.manualCleanup();
+  assert.deepEqual(x.turns.map(t=>t.id),["u1","m1","u94","a94","m94"]);
+  assert.equal(x.actions.length,280);
+  assert.match(x.prompts[0],/93 轮旧历史，保护 1/);
+  assert.equal(x.state.branchInProgress,false);
+});
+
+test("cancel, reorder and never-loaded placeholders all stop before confirmation and release the lock", async () => {
+  const x=longChat({onScroll:(_t,_turns,n)=>{if(n===1)x.compactor.stopScan();}});
+  await assert.rejects(x.compactor.manualCleanup(),/停止扫描/);
+  assert.equal(x.state.branchInProgress,false);
+  assert.equal(x.box.scrollTop,400);
+  assert.match(await x.compactor.inspectAll(),/未加载原文 0/);
+  const y=longChat({onScroll:(_t,turns,n)=>{if(n===1)turns.reverse();}});
+  await assert.rejects(y.compactor.cleanupThoughts(),/变化/);
+  const z=longChat({onScroll:t=>{t.visible=false;}});
+  await assert.rejects(z.compactor.manualCleanup(),/第 1 条消息仍未加载/);
+  for(const app of [x,y,z]){
+    assert.deepEqual(app.actions,[]);
+    assert.deepEqual(app.prompts,[]);
+    assert.equal(app.state.branchInProgress,false);
+  }
+});
+
+test("a new sujiu marker after scanning is checked again on remount before clicking", async () => {
+  const x=longChat({count:8,onConfirm:turns=>{turns[2].body="new SUJIU";}});
+  await x.compactor.manualCleanup();
+  assert.ok(!x.actions.includes("m0") && !x.actions.includes("u0"));
+  assert.ok(x.actions.includes("m2"));
+});
+
+test("a reorder after confirmation stops before opening any destructive menu", async () => {
+  const x=longChat({count:6,onConfirm:turns=>turns.reverse()});
+  await assert.rejects(x.compactor.cleanupThoughts(),/顺序发生变化/);
+  assert.deepEqual(x.actions,[]);
+});
+
+test("cloud verification allows removed tools only after an actual tool deletion and still catches lost replies", () => {
+  const {compactor:c}=context([]);
+  const before={protectedMessages:[["user","u"],["tool","result"],["model","m"],["tool","SUJIU"]]};
+  const after={protectedMessages:[["user","u"],["model","m"],["tool","SUJIU"]]};
+  assert.throws(()=>c.verifyProtectedMessages(before,after));
+  assert.doesNotThrow(()=>c.verifyProtectedMessages(before,after,true));
+  for (const index of [0,1,2]) {
+    assert.throws(()=>c.verifyProtectedMessages(before,{
+      protectedMessages:after.protectedMessages.filter((_,i)=>i!==index)
+    },true));
+  }
 });

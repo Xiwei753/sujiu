@@ -55,7 +55,7 @@
         isAppContext: location.pathname.startsWith("/app/"),
         topWindow: unsafeWindow?.top || window
     };
-    const SCRIPT_VERSION = "0.4.17";
+    const SCRIPT_VERSION = "0.4.18";
 
     const state = {
         compressionInProgress: false,
