@@ -12,7 +12,7 @@ const PromptPanel = (() => {
       container.hidden = !plan;
       if (plan) {
         root.querySelector('[data-role="snapshot-preview"]').value = CompactionTask.previewText(plan.snapshot);
-        status("已读取摘要，请核对内容。可复制到新会话，原对话仍保留。");
+        status("已读取摘要，请核对内容。摘要保留在当前对话中。");
         container.scrollIntoView?.({ block: "nearest" });
       } else {
         root.querySelector('[data-role="snapshot-preview"]').value = "";
@@ -33,18 +33,6 @@ const PromptPanel = (() => {
       root.querySelector('[data-action="stop-tracking"]').hidden = !active;
       root.querySelector('[data-action="compress"]').disabled = active;
       root.querySelector('[data-action="cleanup-history"]').disabled = active;
-    }
-    async function copySummary() {
-      const preview = root.querySelector('[data-role="snapshot-preview"]');
-      if (!preview.value || root.getElementById("inplace-review").hidden) return;
-      try {
-        await navigator.clipboard.writeText(preview.value);
-        status("已复制摘要正文，可粘贴到新会话。");
-      } catch {
-        preview.focus();
-        preview.select();
-        status("浏览器未允许复制。已选中正文，请手动复制。");
-      }
     }
     function mount() {
       if (document.getElementById("sujiu-aistudio-host")) return;
@@ -97,7 +85,7 @@ const PromptPanel = (() => {
         action("停止监听", "stop-tracking", true),
         make("div", { id: "inplace-review", hidden: true }, [
           role("snapshot-preview", "textarea", { "aria-label": "摘要正文", rows: "5", readonly: "readonly" }),
-          line(action("复制摘要", "copy-summary"), action("收起预览", "cancel-delete"))
+          action("收起预览", "cancel-delete")
         ])
       );
       const history = block(
@@ -190,7 +178,6 @@ const PromptPanel = (() => {
         if (!action) return;
         if (action === "close-panel") { closePanel(); return; }
         if (action === "compress") Compression.run();
-        if (action === "copy-summary") await copySummary();
         if (action === "reset-prompt" && confirm("恢复默认摘要提示词？当前自定义内容将被替换。")) {
           updateUserSettings({ compressPrompt: Config.PROMPTS.FULL });
           refreshActivePromptFromSettings();

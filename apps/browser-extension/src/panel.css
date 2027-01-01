@@ -63,7 +63,6 @@ p, #status { font-size: 13px; color: var(--muted) }
 .block + .block, details { border-top: 1px solid var(--line) }
 .line { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px }
 [data-action="cleanup-history"] { background: var(--paper); color: var(--danger); border-color: var(--line) }
-[data-action="copy-summary"] { color: var(--accent); background: var(--tint) }
 [data-action="close-panel"], [data-action="reset-prompt"] {
   padding: 4px 8px; background: transparent; color: var(--muted); font-size: 13px;
 }

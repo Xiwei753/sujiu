@@ -147,7 +147,7 @@ test("mounts prompt panel without TrustedHTML / innerHTML on the host page", () 
 test("plugin never injects or manages Google System Instructions", () => {
   assert.doesNotMatch(source, /ms-system-instructions|ms-system-instruction-editor/i);
   assert.doesNotMatch(source, /autoInject|auto-inject|applyNative|PromptProfiles|prompt-presets|system-prompt/);
-  assert.doesNotMatch(source, /[.]clipboard[.]readText|data-action", "apply"/);
+  assert.doesNotMatch(source, /[.]clipboard\b|data-action", "apply"/);
   assert.match(source, /role\("summary-prompt", "textarea"/);
   assert.match(source, /action\("清理旧历史", "cleanup-history"\)/);
   assert.match(source, /role\("reduce-visual-effects", "input"/);
@@ -291,25 +291,23 @@ test("settings are collapsed, history is separate and no thought action remains"
   assert.equal(button("stop-scan").hidden, true);
 });
 
-test("only explicit copy writes the visible summary, and blocked clipboard selects it instead", async () => {
+test("summary preview stays in the current chat and closes without accessing the clipboard", async () => {
   const { host, context } = setup();
   const shadow = host.shadowRoot;
-  const preview = shadow.querySelector('[data-role="snapshot-preview"]');
-  const copy = () => shadow.listeners.click[0]({target:shadow.querySelector('[data-action="copy-summary"]')});
-  const writes = [];
-  context.navigator = { clipboard: { writeText: async value => writes.push(value) } };
+  const review = shadow.getElementById("inplace-review");
+  const preview = review.querySelector('[data-role="snapshot-preview"]');
   context.CompactionTask = { previewText: () => "正文" };
+  context.InPlaceCompaction = { cancel: () => context.panel.showCompactionReview(null) };
+
   context.panel.showCompactionReview({ snapshot: "wrapped" });
-  assert.deepEqual(writes, []);
-  await copy();
-  assert.deepEqual(writes, ["正文"]);
-  let selected = false;
-  preview.focus = () => {};
-  preview.select = () => { selected = true; };
-  context.navigator.clipboard.writeText = async () => { throw Error("denied"); };
-  await copy();
-  assert.ok(selected);
-  context.panel.showCompactionReview(null);
+  assert.equal(review.hidden, false);
+  assert.equal(preview.value, "正文");
+  assert.equal(preview.getAttribute("readonly"), "readonly");
+  assert.equal(shadow.querySelector('[data-action="copy-summary"]'), null);
+  assert.doesNotMatch(shadow.querySelector('[data-role="status"]').textContent, /复制|新会话/);
+  const close = review.querySelector('[data-action="cancel-delete"]');
+  assert.equal(close.textContent, "收起预览");
+  await shadow.listeners.click[0]({ target: close });
+  assert.equal(review.hidden, true);
   assert.equal(preview.value, "");
-  assert.equal(shadow.getElementById("inplace-review").hidden, true);
 });

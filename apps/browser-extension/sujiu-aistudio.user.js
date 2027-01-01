@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Sujiu AI Studio Tools
 // @namespace    https://github.com/Xiwei753/sujiu
-// @version      0.4.20
+// @version      0.4.21
 // @updateURL    https://raw.githubusercontent.com/Xiwei753/sujiu/main/apps/browser-extension/sujiu-aistudio.user.js
 // @downloadURL  https://raw.githubusercontent.com/Xiwei753/sujiu/main/apps/browser-extension/sujiu-aistudio.user.js
 // @description  AI Studio manual context compaction and history cleanup
@@ -13,12 +13,12 @@
 // ==/UserScript==
 (function () {
 "use strict";
-const bootstrapStatus = { version: "0.4.20", phase: "loaded", loadedAt: new Date().toISOString() };
+const bootstrapStatus = { version: "0.4.21", phase: "loaded", loadedAt: new Date().toISOString() };
 window.__SUJIU_AISTUDIO_BOOT__ = bootstrapStatus;
 console.info("[Sujiu AI Studio] injected", bootstrapStatus.version, location.href);
 try {
 const unsafeWindow = window;
-const PANEL_CSS = ":host {\n  color-scheme: light dark;\n  --paper: #fff;\n  --ink: #172c31;\n  --muted: #52676c;\n  --line: #dce6e7;\n  --soft: #f2f6f6;\n  --accent: #08675d;\n  --accent-ink: #fff;\n  --danger: #b1272e;\n  --tint: #e6f5f0;\n  font: 14px/1.5 system-ui, sans-serif;\n  text-align: left;\n  letter-spacing: normal;\n}\n@media (prefers-color-scheme: dark) {\n  :host {\n    --paper: #192125;\n    --ink: #f0f6f6;\n    --muted: #b3c1c6;\n    --line: #374448;\n    --soft: #263136;\n    --accent: #7ce0c7;\n    --accent-ink: #12342e;\n    --danger: #ffa5a3;\n    --tint: #213e3b;\n  }\n}\n* { box-sizing: border-box }\n[hidden] { display: none !important }\nbutton, input, textarea { font: inherit; color: inherit; border-radius: 10px }\nbutton, summary { cursor: pointer; touch-action: manipulation; font-weight: 550 }\nbutton { min-height: 40px; border: 1px solid transparent; padding: 7px 12px; background: var(--soft) }\nbutton:hover { border-color: currentColor }\nbutton:disabled { opacity: .6; cursor: wait }\n:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px }\n#toggle, [data-action=\"compress\"] { background: var(--accent); color: var(--accent-ink) }\n#toggle { border-radius: 24px; box-shadow: 0 3px 16px #00142235; padding: 8px 16px; user-select: none }\n#pane {\n  background: var(--paper);\n  color: var(--ink);\n  border: 1px solid var(--line);\n  border-radius: 18px;\n  box-shadow: 0 10px 40px #0014222e;\n  overscroll-behavior: contain;\n  overflow-wrap: anywhere;\n  scroll-padding-block: 60px 80px;\n}\n.panel-header {\n  position: sticky;\n  top: 0;\n  z-index: 1;\n  padding: 8px 16px;\n  background: var(--paper);\n  border-bottom: 1px solid var(--line);\n}\n.panel-header, .row { display: flex; align-items: center; justify-content: space-between; gap: 8px }\nh2, h3, p { margin: 0 }\nh2 { font-size: 17px }\nh3 { font-size: 15px }\np, #status { font-size: 13px; color: var(--muted) }\n.block { display: grid; gap: 10px; padding: 16px }\n.block + .block, details { border-top: 1px solid var(--line) }\n.line { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px }\n[data-action=\"cleanup-history\"] { background: var(--paper); color: var(--danger); border-color: var(--line) }\n[data-action=\"copy-summary\"] { color: var(--accent); background: var(--tint) }\n[data-action=\"close-panel\"], [data-action=\"reset-prompt\"] {\n  padding: 4px 8px; background: transparent; color: var(--muted); font-size: 13px;\n}\ntextarea, input[type=\"number\"] { padding: 8px; border: 1px solid var(--line); background: var(--paper) }\ninput[type=\"number\"] { width: 72px; min-height: 40px; text-align: center }\ninput[type=\"checkbox\"] { width: 18px; height: 18px; margin: 0; accent-color: var(--accent) }\ntextarea { display: block; width: 100%; resize: vertical; min-height: 90px; line-height: 1.6 }\n#inplace-review { display: grid; gap: 10px }\nsummary { padding: 14px 16px; color: var(--muted) }\nsummary::marker { color: var(--accent) }\ndetails .block { padding-top: 0 }\nfooter { position: sticky; bottom: 0; background: var(--tint) }\nfooter button { width: 100%; background: var(--accent); color: var(--accent-ink) }\n#status:not(:empty) { padding: 10px 16px; max-height: min(128px, 20dvh); overflow: auto; color: var(--ink) }\n@media (pointer: coarse) {\n  button { min-height: 44px }\n  input, textarea { font-size: 16px }\n}\n@media (max-width: 350px) {\n  .block { padding: 12px }\n  .line { gap: 6px }\n  button { padding-inline: 6px }\n}\n";
+const PANEL_CSS = ":host {\n  color-scheme: light dark;\n  --paper: #fff;\n  --ink: #172c31;\n  --muted: #52676c;\n  --line: #dce6e7;\n  --soft: #f2f6f6;\n  --accent: #08675d;\n  --accent-ink: #fff;\n  --danger: #b1272e;\n  --tint: #e6f5f0;\n  font: 14px/1.5 system-ui, sans-serif;\n  text-align: left;\n  letter-spacing: normal;\n}\n@media (prefers-color-scheme: dark) {\n  :host {\n    --paper: #192125;\n    --ink: #f0f6f6;\n    --muted: #b3c1c6;\n    --line: #374448;\n    --soft: #263136;\n    --accent: #7ce0c7;\n    --accent-ink: #12342e;\n    --danger: #ffa5a3;\n    --tint: #213e3b;\n  }\n}\n* { box-sizing: border-box }\n[hidden] { display: none !important }\nbutton, input, textarea { font: inherit; color: inherit; border-radius: 10px }\nbutton, summary { cursor: pointer; touch-action: manipulation; font-weight: 550 }\nbutton { min-height: 40px; border: 1px solid transparent; padding: 7px 12px; background: var(--soft) }\nbutton:hover { border-color: currentColor }\nbutton:disabled { opacity: .6; cursor: wait }\n:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px }\n#toggle, [data-action=\"compress\"] { background: var(--accent); color: var(--accent-ink) }\n#toggle { border-radius: 24px; box-shadow: 0 3px 16px #00142235; padding: 8px 16px; user-select: none }\n#pane {\n  background: var(--paper);\n  color: var(--ink);\n  border: 1px solid var(--line);\n  border-radius: 18px;\n  box-shadow: 0 10px 40px #0014222e;\n  overscroll-behavior: contain;\n  overflow-wrap: anywhere;\n  scroll-padding-block: 60px 80px;\n}\n.panel-header {\n  position: sticky;\n  top: 0;\n  z-index: 1;\n  padding: 8px 16px;\n  background: var(--paper);\n  border-bottom: 1px solid var(--line);\n}\n.panel-header, .row { display: flex; align-items: center; justify-content: space-between; gap: 8px }\nh2, h3, p { margin: 0 }\nh2 { font-size: 17px }\nh3 { font-size: 15px }\np, #status { font-size: 13px; color: var(--muted) }\n.block { display: grid; gap: 10px; padding: 16px }\n.block + .block, details { border-top: 1px solid var(--line) }\n.line { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px }\n[data-action=\"cleanup-history\"] { background: var(--paper); color: var(--danger); border-color: var(--line) }\n[data-action=\"close-panel\"], [data-action=\"reset-prompt\"] {\n  padding: 4px 8px; background: transparent; color: var(--muted); font-size: 13px;\n}\ntextarea, input[type=\"number\"] { padding: 8px; border: 1px solid var(--line); background: var(--paper) }\ninput[type=\"number\"] { width: 72px; min-height: 40px; text-align: center }\ninput[type=\"checkbox\"] { width: 18px; height: 18px; margin: 0; accent-color: var(--accent) }\ntextarea { display: block; width: 100%; resize: vertical; min-height: 90px; line-height: 1.6 }\n#inplace-review { display: grid; gap: 10px }\nsummary { padding: 14px 16px; color: var(--muted) }\nsummary::marker { color: var(--accent) }\ndetails .block { padding-top: 0 }\nfooter { position: sticky; bottom: 0; background: var(--tint) }\nfooter button { width: 100%; background: var(--accent); color: var(--accent-ink) }\n#status:not(:empty) { padding: 10px 16px; max-height: min(128px, 20dvh); overflow: auto; color: var(--ink) }\n@media (pointer: coarse) {\n  button { min-height: 44px }\n  input, textarea { font-size: 16px }\n}\n@media (max-width: 350px) {\n  .block { padding: 12px }\n  .line { gap: 6px }\n  button { padding-inline: 6px }\n}\n";
 // Adapted from lxchx/aistudio-compressor v0.3.2 (MIT); see THIRD_PARTY_NOTICES.md.
     const Config = {
         TAGS: {
@@ -77,7 +77,7 @@ const PANEL_CSS = ":host {\n  color-scheme: light dark;\n  --paper: #fff;\n  --i
         isAppContext: location.pathname.startsWith("/app/"),
         topWindow: unsafeWindow?.top || window
     };
-    const SCRIPT_VERSION = "0.4.20";
+    const SCRIPT_VERSION = "0.4.21";
 
     const state = {
         compressionInProgress: false,
@@ -3436,7 +3436,7 @@ const PromptPanel = (() => {
       container.hidden = !plan;
       if (plan) {
         root.querySelector('[data-role="snapshot-preview"]').value = CompactionTask.previewText(plan.snapshot);
-        status("已读取摘要，请核对内容。可复制到新会话，原对话仍保留。");
+        status("已读取摘要，请核对内容。摘要保留在当前对话中。");
         container.scrollIntoView?.({ block: "nearest" });
       } else {
         root.querySelector('[data-role="snapshot-preview"]').value = "";
@@ -3457,18 +3457,6 @@ const PromptPanel = (() => {
       root.querySelector('[data-action="stop-tracking"]').hidden = !active;
       root.querySelector('[data-action="compress"]').disabled = active;
       root.querySelector('[data-action="cleanup-history"]').disabled = active;
-    }
-    async function copySummary() {
-      const preview = root.querySelector('[data-role="snapshot-preview"]');
-      if (!preview.value || root.getElementById("inplace-review").hidden) return;
-      try {
-        await navigator.clipboard.writeText(preview.value);
-        status("已复制摘要正文，可粘贴到新会话。");
-      } catch {
-        preview.focus();
-        preview.select();
-        status("浏览器未允许复制。已选中正文，请手动复制。");
-      }
     }
     function mount() {
       if (document.getElementById("sujiu-aistudio-host")) return;
@@ -3521,7 +3509,7 @@ const PromptPanel = (() => {
         action("停止监听", "stop-tracking", true),
         make("div", { id: "inplace-review", hidden: true }, [
           role("snapshot-preview", "textarea", { "aria-label": "摘要正文", rows: "5", readonly: "readonly" }),
-          line(action("复制摘要", "copy-summary"), action("收起预览", "cancel-delete"))
+          action("收起预览", "cancel-delete")
         ])
       );
       const history = block(
@@ -3614,7 +3602,6 @@ const PromptPanel = (() => {
         if (!action) return;
         if (action === "close-panel") { closePanel(); return; }
         if (action === "compress") Compression.run();
-        if (action === "copy-summary") await copySummary();
         if (action === "reset-prompt" && confirm("恢复默认摘要提示词？当前自定义内容将被替换。")) {
           updateUserSettings({ compressPrompt: Config.PROMPTS.FULL });
           refreshActivePromptFromSettings();

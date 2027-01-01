@@ -58,7 +58,7 @@ function context(turns, overrides = {}) {
   };
   ctx.RoundSplitter = vm.runInNewContext(roundsSource + "\nRoundSplitter", {});
   const compactor = vm.runInNewContext(source + "\nInPlaceCompaction", ctx);
-  return { compactor, state: ctx.state,
+  return { compactor, state: ctx.state, settings: ctx.userSettings,
     get preview() { return preview; },
     get statuses() { return statuses; },
     get confirmationCalls() { return confirmationCalls; }
@@ -1291,4 +1291,54 @@ test("a user adding sujiu after confirmation protects the remounted answer and a
   await x.compactor.manualCleanup();
   assert.ok(!x.actions.some(id => ["m0", "a0", "u0"].includes(id)));
   assert.ok(x.actions.includes("m2"));
+});
+
+test("multiple sujiu rounds survive two virtualized cleanups without consuming the recent window", async () => {
+  const x = longChat();
+  const original = [...x.turns];
+  const pinned = [0, 1, 2, 4, 31, 32, 33, 64, 90, 94];
+  const input = i => original[3 * i];
+  const reply = i => original[3 * i + 2];
+  input(0).body = "sujiu";
+  // Round 1 already has a mixed-case marker in the reply.
+  input(2).body = "sujiu";
+  reply(2).body = "SUJIU sujiu";
+  reply(4).body = "remember SuJiU";
+  for (const i of [31, 32, 33]) {
+    input(i).body = "[[SUJIU_SCOPE_V2:12345678-00" + i + "]]";
+    reply(i).body = "<details><summary>sujiu · 对话摘要</summary>\n" +
+      "[[SUJIU_MEMORY_V1:12345678-00" + i + "]]\nsummary " + i + "\n</details>";
+  }
+  reply(64).body = "[[SUJIU_MEMORY_V1:12345678-0064]] legacy";
+  reply(90).body = "SuJiu";
+  input(94).body = "SUJIU";
+  const saved = original.map(t => t.body);
+  assert.match(await x.compactor.inspectAll(), /sujiu 保护 11。/);
+
+  for (const [keep, recent, deleted] of [[8, [85, 86, 87, 88, 89, 91, 92, 93], 77], [1, [93], 7]]) {
+    x.settings.keepRounds = keep;
+    await x.compactor.manualCleanup();
+    const preserved = new Set([...pinned, ...recent]);
+    const indices = original.flatMap((_, i) => preserved.has(Math.floor(i / 3)) ? [i] : []);
+    assert.deepEqual(x.turns.map(t => t.id), indices.map(i => original[i].id));
+    assert.deepEqual(x.turns.map(t => t.body), indices.map(i => saved[i]));
+    assert.equal(x.actions.length, original.length - indices.length);
+    assert.ok(x.prompts.at(-1).includes(deleted + " 轮旧历史"));
+    const confirmations = x.prompts.length;
+    await assert.rejects(x.compactor.manualCleanup(), /没有需要清理/);
+    assert.equal(x.prompts.length, confirmations);
+    assert.equal(x.actions.length, original.length - indices.length);
+  }
+});
+
+test("a fully protected conversation has no cleanup targets or confirmation", async () => {
+  const x = longChat({ count: 12 });
+  x.turns.forEach((t, i) => {
+    if (i % 3 === 0) t.body = "sujiu " + i;
+  });
+  await assert.rejects(x.compactor.manualCleanup(), /没有需要清理/);
+  assert.equal(x.turns.length, 36);
+  assert.deepEqual(x.prompts, []);
+  assert.deepEqual(x.actions, []);
+  assert.equal(x.state.branchInProgress, false);
 });
