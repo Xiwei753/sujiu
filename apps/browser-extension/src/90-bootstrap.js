@@ -27,6 +27,7 @@
         // The panel is independent of AI Studio's private RPCs and fragile
         // toolbar selectors; initialize it before any hooks.
         attempt("performance", () => PerformanceTuning.init());
+        attempt("summary-fold", () => SummaryFold.init());
         runtimeInfo.panelInitialized = attempt("panel", () => PromptPanel.mount());
         runtimeInfo.composerInitialized = attempt("composer", () => ComposerTools.init());
         attempt("events", installTopLevelHandlers);

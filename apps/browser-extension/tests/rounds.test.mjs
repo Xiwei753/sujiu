@@ -173,7 +173,9 @@ test("XML state_snapshot alone is not a protection marker", () => {
       keepRounds:1
     };
     const prompt=markers.compose("Summarize",scoped);
-    assert.ok(prompt.includes("摘要第一行单独输出这五个字母：sujiu"));
+    assert.match(prompt, /<details>\s*<summary>sujiu · 对话摘要<\/summary>/);
+    assert.ok(prompt.indexOf("</details>") > prompt.indexOf("[[SUJIU_MEMORY_V1:"));
+    assert.ok(prompt.indexOf("</details>") < prompt.indexOf(scoped.marker));
     assert.ok(prompt.includes("[[SUJIU_MEMORY_V1:12345678-abcd]]"));
     assert.equal(splitter.hasProtectionMarker({role:"user",text:prompt}),false);
   });

@@ -37,15 +37,28 @@
                 createdAt: Date.now()
             };
         },
+        foldTitle: "sujiu · 对话摘要",
         compose(basePrompt, task) {
-            // Only old turns are carried in the scoped request. Protected
-            // recent-turn counts must never be included in the model input.
-            return basePrompt.trim() +
-                "\n\n请仅依据本次请求实际提供的历史记录整理摘要。不要推测后续剧情。" +
-                "\n\n摘要第一行单独输出这五个字母：sujiu" +
-                "\n第二行原样输出任务记忆标识：" + this.memoryMarker(task.marker) +
-                "\n然后继续输出完整的摘要正文。以上两行会随模型摘要一起保留。" +
-                "\n\n[客户端任务] " + task.marker;
+            // The model sees the full history. The keep count is strictly local.
+            return [
+                basePrompt.trim(), "",
+                "只输出下面这一个 HTML 折叠块，不要加代码围栏或前后说明。保持标题和标识原样，用摘要替换占位文字。不要复制旧摘要的标签和标识。",
+                "<details>",
+                "<summary>" + this.foldTitle + "</summary>", "",
+                this.memoryMarker(task.marker), "",
+                "（摘要正文）", "",
+                "</details>", "",
+                "[客户端任务] " + task.marker
+            ].join("\n");
+        },
+        // Only strip a complete wrapper for display. Never interpret model
+        // output as markup or change the saved snapshot used by preflight.
+        previewText(snapshot) {
+            const text = snapshot.trim();
+            const match = text.match(/^<details>\s*<summary>[^<>]*<\/summary>\s*([\s\S]*?)\s*<\/details>$/i);
+            if (!match || /<\/?details\b/i.test(match[1])) return text;
+            const body = match[1].replace(/^\[\[SUJIU_MEMORY_V1:[a-z0-9-]{8,80}\]\]\s*/i, "");
+            return body.trim();
         },
         parsePrompt(prompt) {
             if (typeof prompt !== "string") return null;

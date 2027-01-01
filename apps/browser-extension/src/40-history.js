@@ -33,6 +33,12 @@
         if (!snapshot.includes(pinnedMarker)) {
             throw new Error("摘要缺少永久记忆标识，无法确保后续压缩保护它；请重新生成摘要");
         }
+        if (/^<details>\s*<summary>/i.test(snapshot)) {
+            const body = CompactionTask.previewText(snapshot);
+            if (!/<\/details>$/i.test(snapshot) || !body || body === "（摘要正文）") {
+                throw new Error("折叠摘要尚未完成或正文为空，请等生成结束后再读取");
+            }
+        }
         return {
             snapshot,
             pinnedMarker,

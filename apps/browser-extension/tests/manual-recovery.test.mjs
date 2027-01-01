@@ -77,20 +77,65 @@ test("summary command contains neither protected count nor last-round instructio
   const task = x.task.create("chat-1", 20);
   const prompt = x.task.compose("仅总结收到的历史", task);
   assert.equal(x.task.parsePrompt(prompt)?.marker, task.marker);
-  assert.ok(!prompt.includes("20"));
+  assert.ok(!prompt.replaceAll(task.id, "").includes("20"));
   assert.doesNotMatch(prompt, /recent|最近.*轮|保留.*轮/i);
 });
 
-test("default prompt summarizes only the supplied story chronology", () => {
+test("default prompt covers the entire conversation without story-specific sections", () => {
   const m = stateSource.match(/\n            FULL: ("(?:\\.|[^"\\])*"),\n            SNIPPET:/);
-  assert.ok(m);
   const prompt = JSON.parse(m[1]);
-  assert.match(prompt, /时间线|时间先后/);
-  assert.match(prompt, /历史截点/);
-  assert.match(prompt, /摘要应涵盖整段历史/);
-  assert.match(prompt, /近期对话/);
-  assert.match(prompt, /人物与关系/);
-  assert.match(prompt, /未解决线索/);
-  assert.ok(prompt.length > 1100);
-  assert.doesNotMatch(prompt, /最近保留轮次|指定的较早轮次|最新剧情由保留/);
+  assert.match(prompt, /完整对话/);
+  assert.match(prompt, /目标、偏好和限制/);
+  assert.match(prompt, /尚未解决/);
+  assert.match(prompt, /旧摘要.*最新/);
+  assert.doesNotMatch(prompt, /角色扮演|人物与关系|剧情|伏笔|历史截点|最近保留轮次/);
+  assert.ok(prompt.length < 400);
+});
+
+test("folded model reply stays byte-identical during recovery, with clean display text",async()=>{
+  const body="已经定下两项需求。\n下一步核对兼容性。";
+  const snapshot="<details>\n<summary>sujiu · 对话摘要</summary>\n\n"+memory+"\n\n"+body+"\n\n</details>";
+  const turns=[...pairs(3),{role:"user",text:marker},{role:"model",text:snapshot}];
+  const x=setup(turns,{promptId:"chat-1",marker,keepRounds:1,totalRounds:3,fullHistoryVerified:true});
+  await x.recover();
+  assert.equal(x.staged[0][0],snapshot);
+  assert.equal(x.staged[0][2].pinnedMarker,memory);
+  assert.equal(x.task.previewText(snapshot),body);
+  assert.equal(x.task.previewText(memory+"\nold"),memory+"\nold");
+  assert.ok(x.task.isProtectedMessage(snapshot));
+});
+
+test("missing, truncated or placeholder-only HTML summaries cannot stage cleanup",async()=>{
+  const start="<details>\n<summary>sujiu · 对话摘要</summary>\n"+memory+"\n";
+  for (const text of [start+"partial",start+"</details>",start+"（摘要正文）\n</details>",start.replace(memory,"")+"text</details>"]){
+    const turns=[...pairs(3),{role:"user",text:marker},{role:"model",text}];
+    const x=setup(turns,{promptId:"chat-1",marker,keepRounds:1,totalRounds:3,fullHistoryVerified:true});
+    await assert.rejects(x.recover(),/折叠摘要|永久记忆标识/);
+    assert.equal(x.staged.length,0);
+  }
+});
+
+test("only the exact previous default migrates, including stored installations",async()=>{
+  const settings=await readFile(new URL("../src/10-settings.js",import.meta.url),"utf8");
+  const run=compressPrompt=>{
+    const window={};
+    let value=JSON.stringify({compressPrompt,keepRounds:17});
+    const cfg=vm.runInNewContext(stateSource+"\n"+settings+"\n({prompts:Config.PROMPTS,userSettings})",{
+      window,unsafeWindow:window,navigator:{platform:"Linux"},location:{pathname:"/prompts/test"},
+      localStorage:{getItem:()=>value,setItem:(_key,v)=>{value=v;}}
+    });
+    return {...cfg,saved:JSON.parse(value)};
+  };
+  const prompts=run("test").prompts;
+  const upgraded=run(prompts.PRIOR_V419_FULL);
+  assert.equal(upgraded.userSettings.compressPrompt,prompts.FULL);
+  assert.equal(upgraded.saved.compressPrompt,prompts.FULL);
+  assert.equal(upgraded.saved.keepRounds,17);
+  const edited=prompts.PRIOR_V419_FULL+"\n我修改过。";
+  assert.equal(run(edited).userSettings.compressPrompt,edited);
+  const x=setup([]);
+  const custom=x.task.compose("只保留关键数字",{marker});
+  assert.ok(custom.startsWith("只保留关键数字"));
+  assert.ok(custom.includes("<summary>sujiu · 对话摘要</summary>"));
+  assert.doesNotMatch(custom,/剧情|角色|伏笔/);
 });

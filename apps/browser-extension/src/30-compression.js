@@ -1,16 +1,16 @@
     const Compression = {
         run() {
             if (state.compressionInProgress || state.branchInProgress) {
-                log.ui("Compression or deletion already running");
+                PromptPanel.status("正在生成摘要或清理历史，请稍候。");
                 return;
             }
             if (InPlaceCompaction.pending) {
-                PromptPanel.status("请先确认或取消已经生成的摘要");
+                PromptPanel.status("请先收起上一次的摘要预览");
                 return;
             }
             const textarea = UI.findInput();
             if (!textarea) {
-                log.ui("Input box not found, cannot run compression");
+                PromptPanel.status("未找到聊天输入框。");
                 return;
             }
             if (textarea.value) {
@@ -34,6 +34,7 @@
             state.compressionRequestPending = true;
             state.compressionResponsePending = false;
             UI.setButtonLoading(true);
+            PromptPanel.setTracking?.(true);
             setTextareaValue(textarea, prompt);
             textarea.focus();
             textarea.dispatchEvent(new InputEvent("input", { bubbles: true, data: prompt, inputType: "insertText" }));
@@ -121,7 +122,7 @@
                 return;
             }
             log.net("Summary response completed; ready for manual review", { length: snapshot.length });
-            PromptPanel.status("AI Studio 已返回摘要。请先确认模型已经完成，再点击「读取已完成摘要」核对并准备清理。");
+            PromptPanel.status("AI Studio 已返回摘要。请先确认模型已经完成，再点击「读取摘要」核对并准备清理。");
             Compression.finalizeRun();
         },
 
@@ -155,6 +156,7 @@
             state.compressionInProgress = false;
             state.historyCapturePending = false;
             UI.setButtonLoading(false);
+            PromptPanel.setTracking?.(false);
         },
 
         isCompressionPrompt(bodyText) {

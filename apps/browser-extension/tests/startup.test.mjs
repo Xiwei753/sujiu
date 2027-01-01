@@ -17,6 +17,7 @@ function start({ inAppContext = false, networkFails = false } = {}) {
     PromptPanel: { mount() { calls.push("panel"); } },
     ComposerTools: { init() { calls.push("composer"); } },
     PerformanceTuning: { init() { calls.push("performance"); } },
+    SummaryFold: { init() { calls.push("summary-fold"); } },
     NetworkMonitor: { init() { calls.push("network"); if (networkFails) throw new Error("network failure"); } },
     installTopLevelHandlers() { calls.push("events"); },
     UI: { init() { calls.push("toolbar"); } },
@@ -36,6 +37,7 @@ test("UI mounts before network interceptors and survives an interceptor failure"
   assert.equal(result.info.errors[0].stage, "network");
   assert.ok(result.calls.includes("toolbar"));
   assert.ok(result.calls.includes("performance"));
+  assert.ok(result.calls.includes("summary-fold"));
 });
 
 test("panel also mounts in legacy /app routes where native toolbar is skipped", () => {

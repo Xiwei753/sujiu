@@ -112,9 +112,6 @@
             return (role === "user" || role === "model" || role === "toolTrace") &&
                 CompactionTask.isProtectedMessage(String(turn.textContent || ""));
         }
-        function isArchiveReply(turn) {
-            return normalizeType(turn) === "model" && isProtectedTurn(turn);
-        }
         function isArchiveRequest(turn) {
             return Boolean(temporaryTaskId(turn));
         }
@@ -124,8 +121,7 @@
                     isArchiveRequest(group.turns[0]));
         }
 
-        // The USER scope marker is a disposable plugin-generated task.
-        // Only the MODEL memory marker denotes a persistent summary.
+        // A scope marker pins the entire task, even if the reply is truncated.
         function temporaryTaskId(turn) {
             if (turn[scanned]) return turn.taskId;
             if (normalizeType(turn) !== "user") return null;
@@ -134,40 +130,14 @@
             return match ? match[1].toLowerCase() : null;
         }
 
-        function temporaryTasks(turns) {
-            const tasks = [];
-            for (let index = 0; index < turns.length; index++) {
-                const prompt = turns[index];
-                const id = temporaryTaskId(prompt);
-                if (!id) continue;
-                const replies = [];
-                for (let next = index + 1; next < turns.length; next++) {
-                    const candidate = turns[next];
-                    const type = normalizeType(candidate);
-                    if (type === "user") break;
-                    if (!isTrace(type) || isProtectedTurn(candidate)) replies.push(candidate);
-                }
-                // Any MODEL response following the explicit script task is
-                // potentially a precious summary, even when its marker was
-                // stripped by rendering. Never gamble with its native delete.
-                tasks.push({ prompt, replies, reply: replies[0] || null });
-            }
-            return tasks;
-        }
-
         function pairedArchiveIds(turns) {
-            return new Set(temporaryTasks(turns)
-                .flatMap(task => task.replies.map(turnKey)));
-        }
-
-        function safeDisposablePrompts(turns) {
-            return temporaryTasks(turns)
-                // Google native USER deletion has destroyed its paired MODEL
-                // reply in real use. An associated MODEL makes the scope USER
-                // unsafe to remove with the native menu: preserve for now.
-                .filter(task => task.replies.length === 0)
-                .filter(task => hasIndependentDeleteMenu(task.prompt))
-                .map(task => task.prompt);
+            const ids = new Set();
+            let inArchive = false;
+            for (const turn of turns) {
+                if (normalizeType(turn) === "user") inArchive = isArchiveRequest(turn);
+                else if (inArchive) ids.add(turnKey(turn));
+            }
+            return ids;
         }
 
         // Stable memory markers live in Google-saved message text. We cannot
@@ -212,53 +182,17 @@
             }
         }
 
-        async function readSavedArchiveInventory(promptId, allowOpaque = false) {
+        async function readSavedArchiveInventory(promptId) {
             const capture = await fetchResolvedPromptThread(promptId);
             if (!capture?.entries?.length) {
                 throw new Error("无法读取 Google 云端完整历史，拒绝清理");
             }
             const turns = extractResolvedTurns(capture.entries);
-            // Native search/grounding and failed tool calls can contribute
-            // opaque entries. Requiring a two-role transcript here would
-            // block valid chats. Keep them for post-save diagnostics.
-            if (!allowOpaque) assertSupportedEntries(capture.entries, turns);
-            const inventory = archiveInventory(turns,
+            assertSupportedEntries(capture.entries, turns);
+            return archiveInventory(turns,
                 turn => turn.role === "model" && isThoughtOnlyTurn(turn) ?
                     "thought" : turn.role,
                 turn => turn.text);
-            // A thought-only cleanup must not silently lose a normal reply
-            // that happens to lack a Sujiu-specific memory marker.
-            inventory.protectedMessages = allowOpaque
-                ? capture.entries
-                    .filter(entry => Array.isArray(entry) && entry.length >= 9)
-                    .filter(entry => !isThoughtOnlyTurn({
-                        role: entry[8], entry
-                    }))
-                    .filter(entry => !(entry[8] === "user" &&
-                        /\[\[SUJIU_SCOPE_V2:[a-z0-9-]{8,80}\]\]/i.test(
-                            String(extractResolvedEntryText(entry) || ""))))
-                    .map(entry => {
-                        const text = extractResolvedEntryText(entry);
-                        // Preserve unrecognized tool messages and error
-                        // artifacts as opaque records, not as deletable turns.
-                        return [String(entry[8] ?? "unknown"),
-                            text || JSON.stringify(entry)];
-                    })
-                : turns
-                    .filter(turn => !isThoughtOnlyTurn(turn))
-                    .map(turn => [turn.role, String(turn.text || "")]);
-            return inventory;
-        }
-
-        function verifyProtectedMessages(before, after, removedTools = false) {
-            // Only relax the comparison for explicit tool roles after a
-            // confirmed tool deletion. Retain opaque rows and all dialogue.
-            const retained = inventory => inventory.protectedMessages.filter(([role, text]) =>
-                !removedTools || !["tool", "function", "search"].includes(role) ||
-                CompactionTask.isProtectedMessage(text));
-            if (JSON.stringify(retained(before)) !== JSON.stringify(retained(after))) {
-                throw new Error("Google 保存的普通对话或摘要记录与此前读取结果不一致");
-            }
         }
 
         const actionArea = "ms-chat-turn-options, .turn-footer, .turn-header, .actions-container, .hover-or-edit";
@@ -384,9 +318,7 @@
                     checkSession(plan.promptId);
                     const turn = turns[i];
                     if (i === 0 || isPlaceholder(turn)) {
-                        const progress = "正在加载并检查消息 " + (i + 1) + "/" + turns.length;
-                        PromptPanel.scanProgress?.(progress);
-                        PromptPanel.status(progress);
+                        PromptPanel.scanProgress?.("加载消息 " + (i + 1) + "/" + turns.length);
                         await loadTurn(turn, keys[i], plan.promptId, i);
                     }
                     if (!inspect && !nativeTrigger(turn)) await revealMenus([turn]);
@@ -452,7 +384,7 @@
                     // A separate MODEL turn is protected only if it has a marker.
                     groups.push({ turns: [turn], hasModel: true,
                         kind: isProtectedTurn(turn) ? "memory" : "round" });
-                } else if (!group || group.kind === "opaque") {
+                } else if (!group || group.kind === "opaque" || (group.hasModel && isTrace(type))) {
                     groups.push({ turns: [turn], hasModel: isModel,
                         kind: "round" });
                 } else {
@@ -467,7 +399,10 @@
                     }
                 }
             }
-            // Incomplete turns from tool errors are legitimate history.
+            // An activity without an associated exchange is never a cleanup target.
+            for (const group of groups) {
+                if (!group.hasModel && isTrace(normalizeType(group.turns[0]))) group.kind = "opaque";
+            }
             return groups;
         }
 
@@ -521,14 +456,8 @@
                 isArchiveGroup(group) ? [index] : []);
             const chatIndices = regular.flatMap((group, index) =>
                 isArchiveGroup(group) ? [] : [index]);
-            const hasOldArchiveThoughts = groups.some(group =>
-                (group.kind === "memory" || isArchiveGroup(group)) && group.turns.some(turn =>
-                    isTrace(normalizeType(turn)) && !isProtectedTurn(turn) && hasIndependentDeleteMenu(turn)));
-            const hasTemporaryTasks = safeDisposablePrompts(turns).length > 0;
-            if (chatIndices.length <= keepRounds &&
-                !hasOldArchiveThoughts && !hasTemporaryTasks) {
-                throw new Error("当前只有 " + chatIndices.length +
-                    " 轮普通对话，没有超出保留范围的历史，也没有可独立清理的压缩思考块");
+            if (chatIndices.length <= keepRounds) {
+                throw new Error("当前只有 " + chatIndices.length + " 轮普通对话，没有需要清理的旧历史");
             }
             const olderGroupIndices = chatIndices.slice(
                 0, Math.max(0, chatIndices.length - keepRounds));
@@ -554,33 +483,11 @@
                 promptId: Branching.getCurrentPromptId(), recentRounds: Number(userSettings.keepRounds) || 8 });
         }
 
-        // Standalone thought and tool activities are eligible in all rounds.
-        // Unknown nodes remain opaque even if a menu is present.
-        function planThoughtCleanup() {
-            const promptId = Branching.getCurrentPromptId();
-            if (!promptId || promptId === "new_chat") {
-                throw new Error("请先保存当前聊天");
-            }
-            const turns = readTurns();
-            return {
-                thoughtOnly: true, manual: true, promptId,
-                domIds: turns.map(turnKey)
-            };
-        }
-
-        async function cleanupThoughts() {
-            if (deleting) {
-                PromptPanel.status("已有清理操作正在进行");
-                return;
-            }
-            return commit(planThoughtCleanup());
-        }
-
         async function verifyPersistedSummary(plan) {
             const capture = await fetchResolvedPromptThread(plan.promptId);
             if (!capture?.entries?.length) throw new Error("未能读取最新会话，停止删除");
-            assertSupportedEntries(capture.entries, extractResolvedTurns(capture.entries));
             const turns = extractResolvedTurns(capture.entries);
+            assertSupportedEntries(capture.entries, turns);
             const users = turns.filter(turn => turn.role === "user");
             if (users.length < plan.totalRounds + 1) {
                 throw new Error("会话轮数与生成摘要前不一致，请刷新后重新生成摘要");
@@ -599,51 +506,8 @@
             return { capture, turns };
         }
 
-        function preflightDom(plan, savedInventory = null) {
+        function preflightDom(plan) {
             const turns = plan.records || readTurns();
-            // Activity cleanup is independent of the dialogue structure:
-            // include standalone tool traces, never answers or unclassified rows.
-            if (plan.thoughtOnly) {
-                if (turns.length !== plan.domIds.length ||
-                    turns.some((turn, index) =>
-                        turnKey(turn) !== plan.domIds[index])) {
-                    throw new Error("网页聊天节点在准备期间发生变化，请重新点击清理");
-                }
-                // The Google saved transcript and rendered UI expose
-                // different structures. Never gate a native Thinking delete
-                // on an exact archive-list comparison between them.
-                const deletable = [];
-                let skippedThoughts = 0;
-                for (const turn of turns) {
-                    if (!isTrace(normalizeType(turn)) || isProtectedTurn(turn)) continue;
-                    if (hasIndependentDeleteMenu(turn)) deletable.push(turn);
-                    else skippedThoughts++;
-                }
-                const toolCount = deletable.filter(t => normalizeType(t) === "toolTrace").length;
-                const temporary = temporaryTasks(turns);
-                const disposablePrompts = safeDisposablePrompts(turns);
-                // Delete standalone activities and only truly orphaned
-                // plugin USER requests. A paired MODEL is never targeted.
-                deletable.push(...disposablePrompts);
-                const targetIds = deletable.map(turnKey);
-                if (targetIds.some(id => !id) ||
-                    new Set(targetIds).size !== targetIds.length) {
-                    throw new Error("待清理思维链缺少稳定 ID，已停止");
-                }
-                const targets = new Set(targetIds);
-                return {
-                    thoughtOnly: true, targetIds, toolCount,
-                    protectedIds: turns.filter(turn => !targets.has(turnKey(turn)))
-                        .map(turnKey),
-                    protectedSummaryCount: turns.filter(isProtectedTurn).length,
-                    skippedThoughts,
-                    skippedPrompts: temporary.length - disposablePrompts.length,
-                    items: targetIds.length,
-                    deletedOldRounds: 0,
-                    deletedUserCount: disposablePrompts.length
-                };
-            }
-
             const groups = collectGroups(turns);
             // Protect recognized summaries by their native DOM nodes and
             // markers below. Cross-surface matching is diagnostic only:
@@ -686,6 +550,7 @@
             }
 
             const targetTurns = [];
+            const targetRounds = new Map();
             const ignoredOldThoughts = new Set();
             const olderIndices = plan.manual ? plan.olderGroupIndices :
                 dialogueIndices.slice(0, Math.max(0, dialogueIndices.length - plan.recentRounds));
@@ -712,31 +577,11 @@
                         ignoredOldThoughts.add(turnKey(turn));
                     } else {
                         targetTurns.push(turn);
+                        targetRounds.set(turnKey(turn), round);
                     }
                 }
             }
 
-            // Archived MODEL replies are never deletion candidates. A
-            // temporary USER request with an existing MODEL is also retained
-            // until an independently verified, non-cascading way to remove
-            // that request exists. Its Thinking can still be removed.
-            let skippedThoughts = 0;
-            for (const group of groups) {
-                if (!isArchiveGroup(group) && group.kind !== "memory") continue;
-                for (const turn of group.turns) {
-                    if (!isTrace(getRole(turn)) || isProtectedTurn(turn)) continue;
-                    if (hasIndependentDeleteMenu(turn)) {
-                        targetTurns.push(turn);
-                    } else {
-                        skippedThoughts++;
-                    }
-                }
-            }
-
-            const temporary = temporaryTasks(turns);
-            const disposablePrompts = safeDisposablePrompts(turns);
-            // Remove thinking first, then temporary auto-generated prompts.
-            targetTurns.push(...disposablePrompts);
             const targetIds = targetTurns.map(turnKey);
             if (targetIds.some(id => !id) || new Set(targetIds).size !== targetIds.length) {
                 throw new Error("待删除消息缺少稳定 ID，拒绝执行");
@@ -749,17 +594,15 @@
                 throw new Error("保护内容与删除范围发生冲突");
             }
             if (!targetTurns.length && skippedRounds) {
-                throw new Error(skippedRounds + " 轮旧历史均缺少可确认的消息菜单，未删除。请点「检查清理功能」");
+                throw new Error(skippedRounds + " 轮旧历史均缺少可确认的消息菜单，未删除。请点「检查会话」");
             }
             const deletedUserCount = targetTurns.filter(turn => getRole(turn) === "user").length;
             const deletedOldRounds = olderIndices.filter(i => !pinned.has(i)).length - skippedRounds;
             return {
-                targetIds, toolCount: targetTurns.filter(t => getRole(t) === "toolTrace").length,
+                targetIds, targetRounds, toolCount: targetTurns.filter(t => getRole(t) === "toolTrace").length,
                 protectedIds: protectedTurns.map(turnKey),
                 deletedUserCount, deletedOldRounds, skippedRounds, pinnedCount: pinned.size,
                 protectedSummaryCount: turns.filter(isProtectedTurn).length,
-                skippedThoughts,
-                skippedPrompts: temporary.length - disposablePrompts.length,
                 groups: groups.length, items: targetIds.length
             };
         }
@@ -810,24 +653,18 @@
             return null;
         }
 
-        // Only the nearest preceding input can own this reply. Rebuilding
-        // the archive inventory here twice per deletion rereads the entire
-        // conversation and loses markers on virtualized inputs.
-        function belongsToTask(turns, reply, originals) {
-            const index = turns.indexOf(reply);
-            if (index < 0) return true;
-            for (let i = index - 1; i >= 0; i--) {
-                const candidate = turns[i];
-                const saved = originals.get(turnKey(candidate));
-                if (isPlaceholder(candidate)) {
-                    if (saved.role === "user") return Boolean(saved.taskId);
-                    continue;
-                }
-                const role = normalizeType(candidate);
-                if (role !== saved.role) return true;
-                if (role === "user") return Boolean(saved.taskId || temporaryTaskId(candidate));
-            }
-            return false;
+        // Recheck mounted members of this round. The scan already checked
+        // virtualized members and pinned their identity before confirmation.
+        function roundChanged(round, originals) {
+            return round.some(record => {
+                const id = turnKey(record);
+                const node = liveTurn(id);
+                if (!node) return false; // An earlier step may have removed it.
+                const original = originals.get(id);
+                if (node !== original.turn) return true;
+                if (isPlaceholder(node)) return false;
+                return normalizeType(node) !== original.role || isArchiveRequest(node) || isProtectedTurn(node);
+            });
         }
 
         function hasFollowingReply(turns, turn) {
@@ -851,7 +688,7 @@
             return true;
         }
 
-        async function deleteOne(id, thoughtOnly, originals) {
+        async function deleteOne(id, originals, round) {
             const turn = liveTurn(id);
             if (!turn || !turn.isConnected) {
                 return { deleted: false, reason: "目标消息已不在页面" };
@@ -859,25 +696,16 @@
             const type = normalizeType(turn);
             if (isPlaceholder(turn)) return { deleted: false, reason: "原文未加载，无法核对 sujiu" };
             if (type === "unknown") return { deleted: false, reason: "消息类型不明确" };
-            const isTask = Boolean(temporaryTaskId(turn));
-            if (thoughtOnly && !isTrace(type) && !isTask) {
-                return { deleted: false, reason: "目标已变为其他消息类型" };
-            }
-            // Pure thoughts are disposable. Search/tool logs may carry a marker.
-            if (type !== "thought" && isProtectedTurn(turn)) {
+            if (isArchiveRequest(turn)) return { deleted: false, reason: "保留摘要指令" };
+            if (isProtectedTurn(turn)) {
                 return { deleted: false, reason: "消息包含 sujiu 保护标记" };
             }
             const liveTurns = readTurns();
             if (!sameOrder(liveTurns, originals)) {
                 return { deleted: false, reason: "消息列表或顺序发生变化", halt: true };
             }
-            if (type === "model" && belongsToTask(liveTurns, turn, originals)) {
-                return { deleted: false, reason: "该模型回复属于插件压缩结果" };
-            }
-            if (isTask && temporaryTasks(liveTurns).some(task =>
-                turnKey(task.prompt) === id && task.replies.length > 0)) {
-                return { deleted: false,
-                    reason: "原生删除该指令可能连带删除模型摘要，暂时保留" };
+            if (roundChanged(round, originals)) {
+                return { deleted: false, reason: "本轮出现保护标记或消息变化" };
             }
             // An old USER can become adjacent to a standalone summary after
             // its own MODEL has gone. Never ask Google to cascade into it.
@@ -903,9 +731,9 @@
                 return { deleted: false, reason: "菜单打开后消息列表或顺序发生变化", halt: true };
             }
             if (Branching.getCurrentPromptId() !== promptId || liveTurn(id) !== turn ||
-                isPlaceholder(turn) || normalizeType(turn) !== type || (type !== "thought" && isProtectedTurn(turn)) ||
+                isPlaceholder(turn) || normalizeType(turn) !== type || isArchiveRequest(turn) || isProtectedTurn(turn) ||
                 (type === "user" && hasFollowingReply(currentTurns, turn)) ||
-                (type === "model" && belongsToTask(currentTurns, turn, originals)) ||
+                roundChanged(round, originals) ||
                 (turn.contains && !turn.contains(button)) || linkedMenu(button) !== panel ||
                 (panel.contains && !panel.contains(item))) {
                 return { deleted: false, reason: "菜单打开后消息或操作目标已变化" };
@@ -918,25 +746,43 @@
             return { deleted: false, reason: "原生删除后消息尚未消失" };
         }
 
+        function confirmHistoryCleanup(plan, preview) {
+            if (!preview.items) {
+                PromptPanel.status("没有可清理的旧历史。");
+                return false;
+            }
+            const prompt = "将删除 " + preview.deletedOldRounds + " 轮旧历史，共 " +
+                preview.items + " 条消息（含这些轮次的活动记录）。\n" +
+                "保留最近 " + plan.recentRounds + " 轮普通对话、摘要和带 sujiu 标记的整轮对话。" +
+                (preview.skippedRounds ? "另有 " + preview.skippedRounds + " 轮缺少菜单，整轮保留。" : "") +
+                "\nAI Studio 将自动保存，删除不可撤销。继续吗？";
+            if (confirm(prompt)) return true;
+            PromptPanel.status("已取消，未删除任何消息。");
+            return false;
+        }
+
         async function commit(selectedPlan = null) {
             if (deleting) {
                 PromptPanel.status("已有清理操作正在进行");
                 return;
             }
-            let plan = selectedPlan || pending;
-            if (!plan) throw new Error("请先读取摘要或使用「直接清理旧历史」");
+            const plan = selectedPlan || pending;
+            if (!plan) throw new Error("请先读取摘要或使用「清理旧历史」");
             if (!plan.promptId || plan.promptId === "new_chat") throw new Error("请先保存当前聊天");
-            let restore;
             // Acquire before *any* asynchronous preflight. All failures,
             // cancelled confirmations, and unknown tool records release it.
             deleting = true;
             state.branchInProgress = true;
             try {
-            if (Branching.getCurrentPromptId() !== plan.promptId) {
-                throw new Error("会话已切换，请重新读取摘要");
+                await cleanHistory(plan);
+            } finally {
+                deleting = false;
+                state.branchInProgress = false;
             }
-            // Preflight still verifies the staged summary and protected
-            // boundary; only post-deletion server polling is removed.
+        }
+
+        async function cleanHistory(plan) {
+            checkSession(plan.promptId);
             if (!plan.manual) await verifyPersistedSummary(plan);
             // A cloud snapshot is useful for post-delete diagnostics, but
             // cannot be required for deletion: Google may render different
@@ -944,8 +790,7 @@
             // Native deletion targets are selected and protected in the DOM.
             let savedInventory = null;
             try {
-                savedInventory = await readSavedArchiveInventory(
-                    plan.promptId, Boolean(plan.thoughtOnly));
+                savedInventory = await readSavedArchiveInventory(plan.promptId);
             } catch (error) {
                 log.ui("Cloud archive baseline unavailable; continuing with " +
                     "native DOM protections", String(error?.message || error));
@@ -956,53 +801,26 @@
             if (plan.prepareHistory) plan = planManualCleanup(plan.recentRounds, records || readTurns());
             if (records) plan = { ...plan, records };
             const preview = preflightDom(plan);
-            const prompt = plan.thoughtOnly
-                ? "准备删除 " + (preview.items - preview.toolCount - preview.deletedUserCount) +
-                    " 条纯思考、" + preview.toolCount + " 条含搜索或工具记录的独立活动、" +
-                    preview.deletedUserCount + " 条孤立临时指令。普通对话、模型回复、" +
-                    preview.protectedSummaryCount + " 条带保护标识的消息都会保留。" +
-                    (preview.skippedThoughts ? "另有 " + preview.skippedThoughts +
-                        " 个没有独立删除菜单的思考块将跳过。" : "") +
-                    (preview.skippedPrompts ? "另有 " + preview.skippedPrompts +
-                        " 条带模型回复或无删除菜单的临时输入会保留。" : "") +
-                    "原生删除不可撤销，继续？"
-                : (plan.manual ? "手动清理（无需摘要）：准备删除 " : "准备一次性清理 ") +
-                preview.deletedOldRounds + " 轮旧历史" +
-                "，保护 " + preview.protectedSummaryCount + " 条带保护标识的消息" +
-                "，清理压缩思维链及没有模型回复的临时指令。含搜索或工具记录的独立活动共删除 " +
-                preview.toolCount + " 条。" +
-                (preview.skippedPrompts ? "另有 " + preview.skippedPrompts +
-                    " 条带模型回复或无删除菜单的临时输入会保留。" : "") +
-                (preview.skippedRounds ? "有 " + preview.skippedRounds +
-                    " 轮缺少独立菜单，整轮保留。" : "") +
-                "最近 " + plan.recentRounds + " 轮普通对话会保留。" +
-                "无法识别的历史摘要仍需人工核对。" +
-                (preview.skippedThoughts ? "另有 " + preview.skippedThoughts +
-                    " 个无法独立删除的思考块会保留。" : "") +
-                "删除操作使用 AI Studio 原生消息菜单，Google 会自行自动保存。全部删除后统一等待保存响应。该操作不可撤销，继续？";
-            if (!preview.items) {
-                PromptPanel.status(plan.thoughtOnly ?
-                    (preview.skippedThoughts ? "识别到 " + preview.skippedThoughts +
-                        " 个独立思考块，但未找到可确认的消息菜单。" : "没有可单独清理的活动块，含正文或保护标记的记录会保留。") +
-                        "可点「检查清理功能」查看详情。" :
-                    "没有可删除的旧对话或独立思考块。带保护标识的消息均已保留。");
-                return;
-            }
             const originals = new Map((records || readTurns()).map((turn, index) =>
                 [turnKey(turn), { turn: turn[scanned] ? turn.node : turn, index,
-                    role: normalizeType(turn), taskId: temporaryTaskId(turn) }]));
-            if (records) PromptPanel.status("已检查全部 " + records.length + " 条消息，尚未删除。");
-            if (!confirm(prompt)) return;
+                    role: normalizeType(turn) }]));
+            if (!confirmHistoryCleanup(plan, preview)) return;
             checkSession(plan.promptId);
-            restore = rememberPosition(readTurns()[0]);
-            let processed = 0, removedTools = false;
+            const restore = rememberPosition(readTurns()[0]);
+            let processed = 0;
             const saveBaseline = SaveMonitor.attempts;
             let lastDeletionStartedAt = 0;
             try {
                 const protectedSet = new Set(preview.protectedIds);
                 let skipped = 0;
                 let firstReason = "";
+                let failedRound = null;
                 for (const id of preview.targetIds) {
+                    const round = preview.targetRounds.get(id);
+                    if (failedRound === round) {
+                        skipped++;
+                        continue;
+                    }
                     if (Branching.getCurrentPromptId() !== plan.promptId) {
                         throw new Error("清理过程中会话已经切换");
                     }
@@ -1019,7 +837,7 @@
                     const attemptStartedAt = Date.now();
                     let result;
                     try {
-                        result = await deleteOne(id, Boolean(plan.thoughtOnly), originals);
+                        result = await deleteOne(id, originals, round);
                     } catch (error) {
                         result = { deleted: false,
                             reason: String(error?.message || error) };
@@ -1027,17 +845,15 @@
                     if (result?.halt) throw new Error(result.reason);
                     if (result?.deleted) {
                         processed++;
-                        if (original.role === "toolTrace") removedTools = true;
                         lastDeletionStartedAt = attemptStartedAt;
                     } else {
                         skipped++;
+                        failedRound = round;
                         firstReason ||= result?.reason || "无法确认删除";
                         log.ui("Skipping undeletable native turn",
                             result?.reason || "unknown");
                     }
-                    // An Angular cascading delete may remove the summary
-                    // alongside its temporary user prompt. Stop immediately
-                    // if that happens, instead of deleting the rest blindly.
+                    // Stop on any unexpected cascade into a protected round.
                     for (const protectedId of protectedSet) {
                         if (liveTurn(protectedId) !== originals.get(protectedId)?.turn) {
                             throw new Error("受保护消息已消失或被替换，已停止清理，请核对摘要");
@@ -1054,12 +870,8 @@
                         " 项。首个原因：" + firstReason);
                     return;
                 }
-                // Once the staged synthetic USER prompt has been removed,
-                // its review plan is no longer actionable. Clear only that
-                // stale plan; the MODEL archive remains in the conversation.
-                if (pending?.marker && ![...document.querySelectorAll("ms-chat-turn")]
-                    .some(turn => isPlaceholder(turn) || (normalizeType(turn) === "user" &&
-                        String(turn.textContent || "").includes(pending.marker)))) {
+                // A changed transcript invalidates any previously staged deletion plan.
+                if (pending) {
                     pending = null;
                     PromptPanel.showCompactionReview(null);
                 }
@@ -1081,13 +893,9 @@
                 let verificationNotice = "";
                 if (savedInventory) {
                     try {
-                        const afterInventory = await readSavedArchiveInventory(
-                            plan.promptId, Boolean(plan.thoughtOnly));
+                        const afterInventory = await readSavedArchiveInventory(plan.promptId);
                         try {
                             verifyArchiveInventory(savedInventory, afterInventory);
-                            if (plan.thoughtOnly) {
-                                verifyProtectedMessages(savedInventory, afterInventory, removedTools);
-                            }
                         } catch (error) {
                             verificationNotice = " 云端保存记录发生变化，请刷新核对：" +
                                 String(error?.message || error);
@@ -1096,18 +904,9 @@
                         verificationNotice = " 未能重新读取云端记录，请刷新核对。";
                     }
                 }
-                if (!selectedPlan) {
-                    pending = null;
-                    PromptPanel.showCompactionReview(null);
-                }
-                PromptPanel.status("批量删除已完成；观察到 " + autosave.attempts +
-                    " 次原生 UpdatePrompt 响应，最后状态 " + autosave.status +
-                    "。这表示保存请求有成功响应，刷新后可核对实际云端历史。" +
-                    (preview.skippedThoughts ? "部分无法独立删除的思考块已保留。" : "") +
+                PromptPanel.status("已清理 " + processed + " 条，Google 自动保存已响应。" +
                     (preview.skippedRounds ? "另有 " + preview.skippedRounds + " 轮缺少菜单，整轮保留。" : "") +
                     (skipped ? " 已跳过 " + skipped + " 条。首个原因：" + firstReason : "") +
-                    (preview.skippedPrompts ? " 另有 " + preview.skippedPrompts +
-                        " 条临时输入未删除，以防连带清除模型摘要。" : "") +
                     verificationNotice);
             } catch (error) {
                 PromptPanel.status("批量清理处理了 " + processed + "/" + preview.items +
@@ -1115,14 +914,6 @@
                     "。请刷新检查服务器实际状态");
                 throw error;
             } finally {
-                deleting = false;
-                state.branchInProgress = false;
-            }
-            } finally {
-                // Outer guard also runs if cloud inspection or DOM preflight
-                // fails before the user sees a confirmation dialog.
-                deleting = false;
-                state.branchInProgress = false;
                 if (restore && Branching.getCurrentPromptId() === plan.promptId) restore();
             }
         }
@@ -1156,14 +947,14 @@
             if (deleting) return;
             pending = null;
             PromptPanel.showCompactionReview(null);
-            PromptPanel.status("已取消清理。摘要已生成在当前聊天中，原始历史仍在。");
+            PromptPanel.status("已收起预览，摘要仍在当前聊天中。");
         }
 
         return Object.freeze({
             stage, commit, manualCleanup, planManualCleanup,
-            cleanupThoughts, planThoughtCleanup, inspectCleanup, inspectAll, stopScan, cancel,
+            inspectCleanup, inspectAll, stopScan, cancel,
             collectGroups, preflightDom, archiveInventory,
-            verifyArchiveInventory, verifyProtectedMessages,
+            verifyArchiveInventory,
             get pending() { return pending; }
         });
     })();

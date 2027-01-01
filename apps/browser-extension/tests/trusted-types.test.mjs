@@ -3,7 +3,9 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import vm from "node:vm";
 
-const source = await readFile(new URL("../src/80-prompt-panel.js", import.meta.url), "utf8");
+const readSource = name => readFile(new URL("../src/" + name, import.meta.url), "utf8");
+const styles = await readSource("panel.css");
+const source = await readSource("79-panel-launcher.js") + "\n" + await readSource("80-prompt-panel.js");
 
 class StrictNode {
   constructor(tag = "div") {
@@ -101,6 +103,7 @@ function setup({ width = 1024, height = 768, store = new Map() } = {}) {
     getElementById(id) { return this.body.getElementById(id); }
   };
   const context = {
+    PANEL_CSS: styles,
     document,
     window,
     localStorage: {
@@ -114,10 +117,10 @@ function setup({ width = 1024, height = 768, store = new Map() } = {}) {
     setInterval: () => 1,
     console: { info: () => {} }
   };
-  vm.runInNewContext(source + "\nPromptPanel.mount();", context);
+  vm.runInNewContext(source + "\nPromptPanel.mount();this.panel = PromptPanel;", context);
   const host = document.getElementById("sujiu-aistudio-host");
   host.viewport = { width, height };
-  return { document, host, window, store };
+  return { document, host, window, store, context };
 }
 
 test("mounts prompt panel without TrustedHTML / innerHTML on the host page", () => {
@@ -144,9 +147,9 @@ test("mounts prompt panel without TrustedHTML / innerHTML on the host page", () 
 test("plugin never injects or manages Google System Instructions", () => {
   assert.doesNotMatch(source, /ms-system-instructions|ms-system-instruction-editor/i);
   assert.doesNotMatch(source, /autoInject|auto-inject|applyNative|PromptProfiles|prompt-presets|system-prompt/);
-  assert.doesNotMatch(source, /[.]clipboard[.]writeText|data-action", "apply"/);
+  assert.doesNotMatch(source, /[.]clipboard[.]readText|data-action", "apply"/);
   assert.match(source, /role\("summary-prompt", "textarea"/);
-  assert.match(source, /action\("直接清理旧历史", "cleanup-history"\)/);
+  assert.match(source, /action\("清理旧历史", "cleanup-history"\)/);
   assert.match(source, /role\("reduce-visual-effects", "input"/);
 });
 
@@ -261,7 +264,52 @@ test("the mobile panel is height-limited and has a sticky close header", () => {
   const toggle = host.shadowRoot.getElementById("toggle");
   toggle.emit("click");
   assert.match(pane.style.maxHeight, /72dvh/);
-  assert.match(source, /\.panel-header\{position:sticky;/);
-  assert.match(source, /#pane\[hidden\]\{display:none\}/);
+  assert.match(styles, /\.panel-header\s*\{\s*position:\s*sticky;/);
+  assert.match(styles, /\[hidden\]\s*\{\s*display:\s*none/);
   assert.ok(pane.style.overflow === "auto");
+});
+
+test("settings are collapsed, history is separate and no thought action remains", () => {
+  const { host, context } = setup();
+  const shadow = host.shadowRoot;
+  const button = name => shadow.querySelector('[data-action="' + name + '"]');
+  const settings = shadow.getElementById("settings");
+  assert.equal(settings.tagName, "DETAILS");
+  assert.equal(settings.getAttribute("open"), null);
+  assert.ok(settings.querySelector('[data-role="summary-prompt"]'));
+  assert.ok(button("cleanup-history"));
+  assert.equal(button("cleanup-thoughts"), null);
+  assert.equal(button("stop-tracking").hidden, true);
+  context.panel.setTracking(true);
+  assert.equal(button("stop-tracking").hidden, false);
+  assert.ok(button("cleanup-history").disabled);
+  context.panel.setTracking(false);
+  assert.equal(button("cleanup-history").disabled, false);
+  context.panel.scanProgress("正在扫描");
+  assert.equal(button("stop-scan").hidden, false);
+  context.panel.scanProgress("");
+  assert.equal(button("stop-scan").hidden, true);
+});
+
+test("only explicit copy writes the visible summary, and blocked clipboard selects it instead", async () => {
+  const { host, context } = setup();
+  const shadow = host.shadowRoot;
+  const preview = shadow.querySelector('[data-role="snapshot-preview"]');
+  const copy = () => shadow.listeners.click[0]({target:shadow.querySelector('[data-action="copy-summary"]')});
+  const writes = [];
+  context.navigator = { clipboard: { writeText: async value => writes.push(value) } };
+  context.CompactionTask = { previewText: () => "正文" };
+  context.panel.showCompactionReview({ snapshot: "wrapped" });
+  assert.deepEqual(writes, []);
+  await copy();
+  assert.deepEqual(writes, ["正文"]);
+  let selected = false;
+  preview.focus = () => {};
+  preview.select = () => { selected = true; };
+  context.navigator.clipboard.writeText = async () => { throw Error("denied"); };
+  await copy();
+  assert.ok(selected);
+  context.panel.showCompactionReview(null);
+  assert.equal(preview.value, "");
+  assert.equal(shadow.getElementById("inplace-review").hidden, true);
 });
