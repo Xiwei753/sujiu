@@ -49,6 +49,8 @@ function context(turns, overrides = {}) {
     },
     PointerEvent: class { constructor() {} },
     MouseEvent: class { constructor() {} },
+    requestAnimationFrame: overrides.requestAnimationFrame,
+    clearTimeout,
     setTimeout: overrides.setTimeout || setTimeout,
     Promise
   };
@@ -260,7 +262,7 @@ test("manual plan becomes invalid if chat DOM changes before deletion starts", (
 
 test("manual cleanup path skips generated-summary verification, but still requires confirmation", () => {
   const code = source.slice(source.indexOf("async function manualCleanup("), source.indexOf("async function waitForProtectedTurns("));
-  assert.match(code, /await scanTurns\(promptId\)/);
+  assert.match(code, /scanTurns\(promptId\)/);
   assert.match(code, /if \(!confirmHistoryCleanup\(plan, preview\)\) return/);
   assert.match(code, /const preview = preflightDom\(\{ \.\.\.plan, records \}\)/);
   assert.match(source, /async function manualCleanup\(\)/);
@@ -531,7 +533,7 @@ test("unmarked text differences are not treated as loss of protected messages", 
 
 test("autosave completion must be followed by cloud archive verification", () => {
   const code = source.slice(source.indexOf("async function manualCleanup("),source.indexOf("async function waitForProtectedTurns("));
-  assert.match(code,/savedInventory = await readSavedArchiveInventory\(\s*promptId\)/);
+  assert.match(code,/baseline = readSavedArchiveInventory\(\s*promptId\)/);
   assert.match(code,/preflightDom\(\{ \.\.\.plan, records \}\)/);
   assert.match(code,/const afterInventory = await readSavedArchiveInventory\(\s*promptId\)/);
   assert.match(code,/verifyArchiveInventory\(savedInventory, afterInventory\)/);
@@ -574,7 +576,7 @@ test("cloud-vs-DOM archive inventory mismatch is never a deletion gate", () => {
   assert.doesNotMatch(code,/verifyArchiveInventory\(/);
   const commit=source.slice(source.indexOf("async function manualCleanup("),
     source.indexOf("async function waitForProtectedTurns("));
-  assert.match(commit,/let savedInventory = null/);
+  assert.match(commit,/baseline = readSavedArchiveInventory\(promptId\)\.catch/);
   assert.match(commit,/const preview = preflightDom\(\{ \.\.\.plan, records \}\)/);
   assert.match(commit,/let verificationNotice = ""/);
 });
@@ -1095,7 +1097,7 @@ test("a virtualized thought host with no rendered content is never clicked", () 
 
 // A stable outer node for every message, but only eight sets of children.
 // Moving the viewport removes text AND the native menu from the old ones.
-function longChat({ count = 95, onScroll, onConfirm, onDelete, getPromptId, confirmResult = true } = {}) {
+function longChat({ count = 95, onScroll, onConfirm, onDelete, getPromptId, confirmResult = true, runtime = {} } = {}) {
   const turns = [], actions = [], prompts = [];
   const box = {scrollTop: 400, clientHeight: 100, scrollHeight: 2000};
   let active, scrolls = 0;
@@ -1153,7 +1155,7 @@ function longChat({ count = 95, onScroll, onConfirm, onDelete, getPromptId, conf
     };
   }
   turns.forEach(mount);
-  const x = context(turns,{confirmResult,getPromptId,setTimeout: fn=>queueMicrotask(fn),
+  const x = context(turns,{confirmResult,getPromptId,setTimeout: fn=>queueMicrotask(fn),...runtime,
     onConfirm: prompt => { prompts.push(prompt); onConfirm?.(turns); },
     document:{
       scrollingElement:box,
@@ -1364,4 +1366,86 @@ test("a new user marker on a redrawn round protects all its members", async () =
   await x.compactor.manualCleanup();
   assert.ok(x.actions.includes("m3"));
   assert.ok(!x.actions.some(id => ["u2","a2","m2"].includes(id)));
+});
+
+test("285 slots scan with no duplicate menu queries and no fixed per-scroll delay", async () => {
+  const delays = [];
+  const x = longChat({confirmResult:false, runtime:{setTimeout(fn,ms) {
+    delays.push(ms);
+    queueMicrotask(fn);
+  }}});
+  let queries = 0;
+  for (const t of x.turns) {
+    const find = t.querySelectorAll;
+    t.querySelectorAll = selector => {
+      if (selector.includes("button")) queries++;
+      return find(selector);
+    };
+  }
+  await x.compactor.manualCleanup();
+  assert.equal(queries,285);
+  assert.ok(delays.reduce((total, ms) => total + ms, 0) < 2000);
+  assert.equal(x.prompts.length,1);
+  assert.deepEqual(x.actions,[]);
+});
+
+test("page loading overlaps the read-only cloud request, but deletion waits for confirmation", async () => {
+  let finishCloud;
+  const cloud = new Promise(resolve => { finishCloud = resolve; });
+  const x = longChat({count:8,confirmResult:false,runtime:{fetchResolvedPromptThread:()=>cloud}});
+  const scan = x.compactor.manualCleanup();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.ok(x.scrolls > 0);
+  assert.equal(x.prompts.length,0);
+  assert.deepEqual(x.actions,[]);
+  finishCloud({entries:[]});
+  await scan;
+  assert.equal(x.prompts.length,1);
+  assert.deepEqual(x.actions,[]);
+});
+
+test("deferred hover menus share one wait and late sujiu text protects its round", async () => {
+  const turns = Array.from({length:12}, (_,i)=>mockTurn("id"+i, i%2?"model":"user"));
+  let waits=0, prompt;
+  for (const turn of turns) {
+    const query = turn.querySelector;
+    turn.querySelector = sel => turn.ready ? query(sel) : null;
+    turn.dispatchEvent = () => {turn.hovered = true;};
+  }
+  const x = context(turns, {
+    onConfirm: message => {prompt = message;},
+    setTimeout(fn, ms) {
+      waits++;
+      for (const t of turns) t.ready=t.hovered;
+      turns[1].textContent = "late SUJIU";
+      queueMicrotask(fn);
+    }
+  });
+  await x.compactor.manualCleanup();
+  assert.equal(waits,1);
+  assert.match(prompt,/4 轮旧历史，共 8 条/);
+});
+
+test("slow virtual mounts can span multiple frames and still protect the right round", async () => {
+  let frames=0, pending, revealed=0;
+  const x=longChat({count:12, confirmResult:false,
+    onScroll(turn) {
+      turn.visible=false;
+      pending={turn, after:frames+3};
+    },
+    runtime:{setTimeout, requestAnimationFrame(cb){
+      queueMicrotask(()=>{
+        frames++;
+        if (pending?.after === frames) {
+          pending.turn.visible=true;
+          if (!revealed++) pending.turn.body="sujiu";
+        }
+        cb();
+      });
+    }}
+  });
+  await x.compactor.manualCleanup();
+  assert.equal(revealed,x.scrolls);
+  assert.match(x.prompts[0],/9 轮旧历史，共 27 条/);
+  assert.deepEqual(x.actions,[]);
 });

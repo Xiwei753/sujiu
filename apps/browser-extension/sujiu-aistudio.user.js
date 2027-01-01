@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Sujiu AI Studio Tools
 // @namespace    https://github.com/Xiwei753/sujiu
-// @version      0.4.22
+// @version      0.4.23
 // @updateURL    https://raw.githubusercontent.com/Xiwei753/sujiu/main/apps/browser-extension/sujiu-aistudio.user.js
 // @downloadURL  https://raw.githubusercontent.com/Xiwei753/sujiu/main/apps/browser-extension/sujiu-aistudio.user.js
 // @description  AI Studio manual context compaction and history cleanup
@@ -13,7 +13,7 @@
 // ==/UserScript==
 (function () {
 "use strict";
-const bootstrapStatus = { version: "0.4.22", phase: "loaded", loadedAt: new Date().toISOString() };
+const bootstrapStatus = { version: "0.4.23", phase: "loaded", loadedAt: new Date().toISOString() };
 window.__SUJIU_AISTUDIO_BOOT__ = bootstrapStatus;
 console.info("[Sujiu AI Studio] injected", bootstrapStatus.version, location.href);
 try {
@@ -77,7 +77,7 @@ const PANEL_CSS = ":host {\n  color-scheme: light dark;\n  --paper: #fff;\n  --i
         isAppContext: location.pathname.startsWith("/app/"),
         topWindow: unsafeWindow?.top || window
     };
-    const SCRIPT_VERSION = "0.4.22";
+    const SCRIPT_VERSION = "0.4.23";
 
     const state = {
         compressionInProgress: false,
@@ -1454,16 +1454,21 @@ const RoundSplitter = Object.freeze({
             return "unknown";
         }
 
-        // Explicit protection is independent of round-level archive guards.
+        function taskIdFromText(text) {
+            return text.match(/\[\[SUJIU_SCOPE_V2:([a-z0-9-]{8,80})\]\]/i)?.[1].toLowerCase() || null;
+        }
+
+        function protection(turn, role) {
+            if (role !== "user" && role !== "model" && role !== "toolTrace") {
+                return { protected: false, taskId: null };
+            }
+            const text = String(turn.textContent || "");
+            const taskId = role === "user" ? taskIdFromText(text) : null;
+            return { protected: !taskId && CompactionTask.isProtectedMessage(text), taskId };
+        }
+
         function isProtectedTurn(turn) {
-            if (turn[scanned]) return turn.protected;
-            const role = normalizeType(turn);
-            // Scope-tagged USER messages are the plugin's own temporary
-            // inputs. They are never protected by their internal "sujiu"
-            // token (or by archived history quoted in their body).
-            if (role === "user" && temporaryTaskId(turn)) return false;
-            return (role === "user" || role === "model" || role === "toolTrace") &&
-                CompactionTask.isProtectedMessage(String(turn.textContent || ""));
+            return turn[scanned] ? turn.protected : protection(turn, normalizeType(turn)).protected;
         }
         function isArchiveRequest(turn) {
             return Boolean(temporaryTaskId(turn));
@@ -1478,9 +1483,7 @@ const RoundSplitter = Object.freeze({
         function temporaryTaskId(turn) {
             if (turn[scanned]) return turn.taskId;
             if (normalizeType(turn) !== "user") return null;
-            const match = String(turn.textContent || "").match(
-                /\[\[SUJIU_SCOPE_V2:([a-z0-9-]{8,80})\]\]/i);
-            return match ? match[1].toLowerCase() : null;
+            return taskIdFromText(String(turn.textContent || ""));
         }
 
         function pairedArchiveIds(turns) {
@@ -1581,28 +1584,33 @@ const RoundSplitter = Object.freeze({
 
         // Some layouts only mount controls while the turn is hovered.
         // Request rendering without clicking or scrolling to a different turn.
-        async function revealMenus(turns) {
-            const missing = turns.filter(turn => turn.dispatchEvent && !nativeTrigger(turn));
-            if (!missing.length) return;
-            for (const turn of missing) {
-                const target = turn.querySelector(".chat-turn-container") || turn;
-                target.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
-                turn.dispatchEvent(new MouseEvent("mouseenter"));
-                if (target !== turn) target.dispatchEvent(new MouseEvent("mouseenter"));
-            }
-            await sleep(80);
+        function hoverTurn(turn) {
+            const target = turn.querySelector(".chat-turn-container") || turn;
+            target.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
+            turn.dispatchEvent(new MouseEvent("mouseenter"));
+            if (target !== turn) target.dispatchEvent(new MouseEvent("mouseenter"));
+        }
+
+        // Use the next paint while the tab is active. A hidden tab can suspend
+        // animation frames, so a pending scan must also be able to advance by timer.
+        function scanFrame() {
+            if (typeof requestAnimationFrame !== "function" || document.hidden) return sleep(16);
+            return new Promise(resolve => {
+                const fallback = setTimeout(resolve, 80);
+                requestAnimationFrame(() => {
+                    clearTimeout(fallback);
+                    resolve();
+                });
+            });
         }
 
         // Angular can rebuild the entire turn while moving its virtual window.
         // Keep compact facts keyed by the native ID (or the original node if id-less).
         let activeScan = null;
 
-        function describeTurn(turn) {
-            return {
-                [scanned]: true, id: turnKey(turn), role: normalizeType(turn),
-                menu: hasIndependentDeleteMenu(turn), protected: isProtectedTurn(turn),
-                taskId: temporaryTaskId(turn)
-            };
+        function describeTurn(turn, menu) {
+            const role = normalizeType(turn);
+            return { [scanned]: true, id: turnKey(turn), role, menu, ...protection(turn, role) };
         }
 
         function stopScan() {
@@ -1629,22 +1637,49 @@ const RoundSplitter = Object.freeze({
         // node after each await, never click an old control or use a row number.
         async function loadTurn(key, promptId, index) {
             let scrolled = false;
+            const scanning = Boolean(activeScan);
             for (let attempt = 0; attempt < 50; attempt++) {
                 checkSession(promptId);
                 const turn = liveTurn(key);
                 if (turn && !isPlaceholder(turn)) {
                     if (!scrolled) return turn;
-                    await sleep(40);
+                    if (scanning) await scanFrame();
+                    else await sleep(40);
                     checkSession(promptId);
                     const mounted = liveTurn(key);
                     if (mounted && !isPlaceholder(mounted)) return mounted;
                 } else if (turn && (!scrolled || attempt % 10 === 0)) {
-                    turn.scrollIntoView?.({ block: "center", inline: "nearest", behavior: "instant" });
+                    // Put the first unread message at the top to mount more upcoming turns.
+                    turn.scrollIntoView?.({ block: scanning && !scrolled ? "start" : "center",
+                        inline: "nearest", behavior: "instant" });
                     scrolled = true;
                 }
-                await sleep(50);
+                if (scanning && attempt < 5) await scanFrame();
+                else await sleep(50);
             }
             throw new Error("第 " + (index + 1) + " 条消息仍未加载，无法核对 sujiu，已停止");
+        }
+
+        // Hover once per missing menu. Pick up synchronous controls immediately,
+        // and give deferred controls a single shared wait for this batch.
+        async function revealScanMenus(missing, records, promptId) {
+            const pending = [];
+            for (const i of missing) {
+                const turn = liveTurn(records[i].id);
+                if (!turn || isPlaceholder(turn)) continue;
+                hoverTurn(turn);
+                if (nativeTrigger(turn)) records[i] = describeTurn(turn, true);
+                else pending.push(i);
+            }
+            if (!pending.length) return;
+            await sleep(80);
+            checkSession(promptId);
+            for (const i of pending) {
+                const turn = liveTurn(records[i].id);
+                if (turn && !isPlaceholder(turn)) {
+                    records[i] = describeTurn(turn, Boolean(nativeTrigger(turn)));
+                }
+            }
         }
 
         async function scanTurns(promptId) {
@@ -1654,19 +1689,27 @@ const RoundSplitter = Object.freeze({
             const records = [];
             activeScan = { stopped: false };
             try {
-                if (!turns.some(isPlaceholder)) await revealMenus(turns);
-                for (const [i, key] of keys.entries()) {
+                while (records.length < keys.length) {
+                    const start = records.length;
+                    await loadTurn(keys[start], promptId, start);
                     checkSession(promptId);
-                    let turn = liveTurn(key);
-                    if (!turn || isPlaceholder(turn)) {
-                        PromptPanel.scanProgress?.("加载消息 " + (i + 1) + "/" + keys.length);
-                        turn = await loadTurn(key, promptId, i);
+                    // Read the whole mounted range before another scroll can
+                    // evict it. Menus that require hovering share one wait.
+                    const missing = [];
+                    const end = Math.min(keys.length, start + 64);
+                    for (let i = start; i < end; i++) {
+                        const turn = liveTurn(keys[i]);
+                        if (!turn || isPlaceholder(turn)) break;
+                        const menu = Boolean(nativeTrigger(turn));
+                        if (!menu && turn.dispatchEvent) missing.push(i);
+                        records.push(describeTurn(turn, menu));
                     }
-                    if (!nativeTrigger(turn)) {
-                        await revealMenus([turn]);
-                        turn = await loadTurn(key, promptId, i);
+                    if (records.length < keys.length || missing.length) {
+                        PromptPanel.scanProgress?.("扫描消息 " + records.length + "/" + keys.length);
                     }
-                    records.push(describeTurn(turn));
+                    if (missing.length) await revealScanMenus(missing, records, promptId);
+                    // Long, fully mounted conversations still need to process Stop and paint.
+                    if (records.length - start === 64 && end < keys.length) await scanFrame();
                 }
                 checkSession(promptId);
                 const current = readTurns();
@@ -1939,7 +1982,10 @@ const RoundSplitter = Object.freeze({
             let turn = await loadTurn(id, promptId, originals.get(id).index);
             if (!nativeTrigger(turn)) {
                 turn.scrollIntoView?.({ block: "center", behavior: "instant" });
-                await revealMenus([turn]);
+                if (turn.dispatchEvent && !nativeTrigger(turn)) {
+                    hoverTurn(turn);
+                    await sleep(80);
+                }
                 turn = await loadTurn(id, promptId, originals.get(id).index);
             }
             checkSession(promptId);
@@ -2036,15 +2082,12 @@ const RoundSplitter = Object.freeze({
             // cannot be required for deletion: Google may render different
             // archive markers or omit tool/error entries in its saved form.
             // Native deletion targets are selected and protected in the DOM.
-            let savedInventory = null;
-            try {
-                savedInventory = await readSavedArchiveInventory(promptId);
-            } catch (error) {
+            const baseline = readSavedArchiveInventory(promptId).catch(error => {
                 log.ui("Cloud archive baseline unavailable; continuing with " +
                     "native DOM protections", String(error?.message || error));
-            }
-            checkSession(promptId);
-            const records = await scanTurns(promptId);
+                return null;
+            });
+            const [records, savedInventory] = await Promise.all([scanTurns(promptId), baseline]);
             checkSession(promptId);
             const plan = planManualCleanup(keepRounds, records);
             const preview = preflightDom({ ...plan, records });
