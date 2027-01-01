@@ -291,23 +291,19 @@ test("settings are collapsed, history is separate and no thought action remains"
   assert.equal(button("stop-scan").hidden, true);
 });
 
-test("summary preview stays in the current chat and closes without accessing the clipboard", async () => {
-  const { host, context } = setup();
+test("only generation and old-history cleanup remain as primary actions", async () => {
+  const {host,context} = setup();
   const shadow = host.shadowRoot;
-  const review = shadow.getElementById("inplace-review");
-  const preview = review.querySelector('[data-role="snapshot-preview"]');
-  context.CompactionTask = { previewText: () => "正文" };
-  context.InPlaceCompaction = { cancel: () => context.panel.showCompactionReview(null) };
-
-  context.panel.showCompactionReview({ snapshot: "wrapped" });
-  assert.equal(review.hidden, false);
-  assert.equal(preview.value, "正文");
-  assert.equal(preview.getAttribute("readonly"), "readonly");
-  assert.equal(shadow.querySelector('[data-action="copy-summary"]'), null);
-  assert.doesNotMatch(shadow.querySelector('[data-role="status"]').textContent, /复制|新会话/);
-  const close = review.querySelector('[data-action="cancel-delete"]');
-  assert.equal(close.textContent, "收起预览");
-  await shadow.listeners.click[0]({ target: close });
-  assert.equal(review.hidden, true);
-  assert.equal(preview.value, "");
+  const button = name => shadow.querySelector('[data-action="' + name + '"]');
+  for (const name of ["recover-summary", "inspect-cleanup", "cancel-delete", "copy-summary"]) {
+    assert.equal(button(name), null);
+  }
+  assert.equal(shadow.getElementById("inplace-review"), null);
+  const calls = [];
+  context.Compression = {run: () => calls.push("generate")};
+  context.InPlaceCompaction = {manualCleanup: () => calls.push("cleanup")};
+  for (const name of ["compress", "cleanup-history"]) {
+    await shadow.listeners.click[0]({target: button(name)});
+  }
+  assert.deepEqual(calls, ["generate", "cleanup"]);
 });

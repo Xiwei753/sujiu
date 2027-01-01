@@ -75,7 +75,7 @@
                 SaveMonitor.record(result.status, url);
                 return result;
             }
-            if (!shouldLogGenerate || !state.compressionInProgress || !state.activeCompressionMarker) {
+            if (!shouldLogGenerate || !state.compressionInProgress || !state.activeCompressionTask) {
                 return originalFetch(input, init);
             }
             try {
@@ -85,7 +85,7 @@
                 const bodyText = typeof init?.body === "string" ? init.body :
                     init?.body != null ? await new Response(init.body).text() : await input.clone().text();
                 const summary = RequestScope.prepare(bodyText,
-                    state.activeCompressionMarker, state.activeCompressionKeepRounds);
+                    state.activeCompressionTask.marker, state.activeCompressionTask.keepRounds);
                 if (!summary) throw new Error("本次请求未包含有效的摘要任务标识");
                 recordSummaryRequest(url, summary);
             } catch (error) {
@@ -121,7 +121,7 @@
 
     function recordSummaryRequest(url, summary) {
         CompactionTask.confirmFullHistory(Branching.getCurrentPromptId(),
-            state.activeCompressionMarker, summary);
+            state.activeCompressionTask, summary);
         PromptPanel.status("摘要请求包含全部 " + summary.transmittedRounds +
             " 轮；最近 " + summary.recentRounds + " 轮原文仅在清理时保留");
         emitNetworkEvent(Config.EVENTS.REQUEST, { url, bodyText: summary.bodyText });
@@ -186,10 +186,10 @@
                     const absoluteUrl = resolveUrl(requestUrl);
                     rememberGoogleApiKey(requestHeaders, absoluteUrl);
                     if (isTargetRequest(absoluteUrl, "GENERATE") &&
-                        state.compressionInProgress && state.activeCompressionMarker) {
+                        state.compressionInProgress && state.activeCompressionTask) {
                         try {
                             const summary = RequestScope.prepare(bodyToText(body),
-                                state.activeCompressionMarker, state.activeCompressionKeepRounds);
+                                state.activeCompressionTask.marker, state.activeCompressionTask.keepRounds);
                             if (!summary) throw new Error("本次请求缺少有效的摘要任务标识");
                             recordSummaryRequest(absoluteUrl, summary);
                             summaryRequest = true;

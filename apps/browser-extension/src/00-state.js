@@ -56,7 +56,7 @@
         isAppContext: location.pathname.startsWith("/app/"),
         topWindow: unsafeWindow?.top || window
     };
-    const SCRIPT_VERSION = "0.4.21";
+    const SCRIPT_VERSION = "0.4.22";
 
     const state = {
         compressionInProgress: false,
@@ -68,8 +68,7 @@
         historyCapturePending: false,
         branchInProgress: false,
         activeCompressionPrompt: "",
-        activeCompressionMarker: "",
-        activeCompressionKeepRounds: 0,
+        activeCompressionTask: null,
         activeCompressionSnippet: Config.PROMPTS.SNIPPET
     };
 

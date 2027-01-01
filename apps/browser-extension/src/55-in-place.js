@@ -1,5 +1,4 @@
     const InPlaceCompaction = (() => {
-        let pending = null;
         let deleting = false;
         const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -15,7 +14,7 @@
             "ms-audio-chunk, ms-video-chunk";
 
         function isPlaceholder(turn) {
-            if (turn[scanned]) return turn.unloaded;
+            if (turn[scanned]) return false;
             const spacer = turn.querySelector('.virtual-scroll-container > div[style*="height"]:empty');
             return spacer?.nodeType === 1 && !turn.querySelector(answerContent) && !turn.querySelector(activity);
         }
@@ -240,23 +239,15 @@
             await sleep(80);
         }
 
-        // The outer turn survives virtual scrolling. Its children (including
-        // the message menu) can disappear as soon as the next turn loads.
-        // Keep only classification facts, scoped to this single operation.
+        // Angular can rebuild the entire turn while moving its virtual window.
+        // Keep compact facts keyed by the native ID (or the original node if id-less).
         let activeScan = null;
 
-        function describeTurn(turn, plan = {}) {
-            const unloaded = isPlaceholder(turn);
-            const role = normalizeType(turn);
-            const trace = Boolean(turn.classList?.contains("thought-activity-host") ||
-                turn.querySelector(activity) || isTrace(role));
+        function describeTurn(turn) {
             return {
-                [scanned]: true, id: turnKey(turn), node: turn, role, trace, unloaded,
-                menu: !unloaded && hasIndependentDeleteMenu(turn),
-                protected: !unloaded && isProtectedTurn(turn),
-                taskId: unloaded ? null : temporaryTaskId(turn),
-                request: Boolean(plan.marker && turn.textContent?.includes(plan.marker)),
-                memory: Boolean(plan.memoryMarker && turn.textContent?.includes(plan.memoryMarker))
+                [scanned]: true, id: turnKey(turn), role: normalizeType(turn),
+                menu: hasIndependentDeleteMenu(turn), protected: isProtectedTurn(turn),
+                taskId: temporaryTaskId(turn)
             };
         }
 
@@ -280,76 +271,59 @@
             return () => { box.scrollTop = bottom ? box.scrollHeight : top; };
         }
 
-        async function loadTurn(turn, key, promptId, index) {
-            if (!isPlaceholder(turn)) return;
-            for (let i = 0; i < 50 && turn.scrollIntoView; i++) {
+        // Scroll can unmount both the menu and its owner. Resolve the current
+        // node after each await, never click an old control or use a row number.
+        async function loadTurn(key, promptId, index) {
+            let scrolled = false;
+            for (let attempt = 0; attempt < 50; attempt++) {
                 checkSession(promptId);
-                if (liveTurn(key) !== turn || turnKey(turn) !== key) {
-                    throw new Error("扫描时消息节点已变化，请重新检查");
-                }
-                if (i === 0 || i === 20) {
-                    turn.scrollIntoView({ block: i ? "start" : "center", inline: "nearest", behavior: "instant" });
-                }
-                await sleep(50);
-                checkSession(promptId);
-                if (!isPlaceholder(turn)) {
-                    // Let Angular finish mounting the text and hover controls.
+                const turn = liveTurn(key);
+                if (turn && !isPlaceholder(turn)) {
+                    if (!scrolled) return turn;
                     await sleep(40);
                     checkSession(promptId);
-                    if (!isPlaceholder(turn) && liveTurn(key) === turn) return;
+                    const mounted = liveTurn(key);
+                    if (mounted && !isPlaceholder(mounted)) return mounted;
+                } else if (turn && (!scrolled || attempt % 10 === 0)) {
+                    turn.scrollIntoView?.({ block: "center", inline: "nearest", behavior: "instant" });
+                    scrolled = true;
                 }
+                await sleep(50);
             }
             throw new Error("第 " + (index + 1) + " 条消息仍未加载，无法核对 sujiu，已停止");
         }
 
-        async function scanTurns(plan, inspect = false) {
+        async function scanTurns(promptId) {
             const turns = readTurns();
-            if (!turns.some(isPlaceholder)) {
-                if (!inspect) await revealMenus(turns);
-                checkSession(plan.promptId);
-                if (!turns.some(isPlaceholder)) return null;
-            }
             const keys = turns.map(turnKey);
             const restore = rememberPosition(turns[0]);
             const records = [];
             activeScan = { stopped: false };
             try {
-                for (let i = 0; i < turns.length; i++) {
-                    checkSession(plan.promptId);
-                    const turn = turns[i];
-                    if (i === 0 || isPlaceholder(turn)) {
-                        PromptPanel.scanProgress?.("加载消息 " + (i + 1) + "/" + turns.length);
-                        await loadTurn(turn, keys[i], plan.promptId, i);
+                if (!turns.some(isPlaceholder)) await revealMenus(turns);
+                for (const [i, key] of keys.entries()) {
+                    checkSession(promptId);
+                    let turn = liveTurn(key);
+                    if (!turn || isPlaceholder(turn)) {
+                        PromptPanel.scanProgress?.("加载消息 " + (i + 1) + "/" + keys.length);
+                        turn = await loadTurn(key, promptId, i);
                     }
-                    if (!inspect && !nativeTrigger(turn)) await revealMenus([turn]);
-                    checkSession(plan.promptId);
-                    const record = describeTurn(turn, plan);
-                    if (record.unloaded || record.id !== keys[i]) {
-                        throw new Error("第 " + (i + 1) + " 条消息在检查时发生变化，已停止");
+                    if (!nativeTrigger(turn)) {
+                        await revealMenus([turn]);
+                        turn = await loadTurn(key, promptId, i);
                     }
-                    records.push(record);
+                    records.push(describeTurn(turn));
                 }
+                checkSession(promptId);
                 const current = readTurns();
-                if (current.length !== turns.length || current.some((t, i) =>
-                    t !== turns[i] || turnKey(t) !== keys[i])) {
+                if (current.length !== keys.length || current.some((t, i) => turnKey(t) !== keys[i])) {
                     throw new Error("扫描期间聊天消息或顺序发生变化，请重新检查");
                 }
                 return records;
             } finally {
                 activeScan = null;
                 PromptPanel.scanProgress?.("");
-                if (Branching.getCurrentPromptId() === plan.promptId) restore();
-            }
-        }
-
-        async function inspectAll() {
-            if (deleting) throw new Error("已有检查或清理操作正在进行");
-            deleting = true;
-            try {
-                const records = await scanTurns({ promptId: Branching.getCurrentPromptId() }, true);
-                return inspectCleanup(records);
-            } finally {
-                deleting = false;
+                if (Branching.getCurrentPromptId() === promptId) restore();
             }
         }
 
@@ -406,38 +380,6 @@
             return groups;
         }
 
-        function stage(snapshot, split, task = null) {
-            const id = Branching.getCurrentPromptId();
-            if (!id || id === "new_chat") throw new Error("保存会话后才能原地压缩");
-            if (!snapshot?.trim()) throw new Error("摘要为空，无法压缩");
-            // Previously generated memories are pinned. Never select
-            // their own model replies for deletion in a later compression.
-            // Archive classification is verified against the live DOM during
-            // preflight. A serialized user index is not a safe deletion index
-            // when previous compression exchanges are excluded from N rounds.
-            const pinnedOlderRounds = [];
-            const pinnedMemoryTexts = (split.older || [])
-                .filter(turn => turn.role === "model" &&
-                    CompactionTask.isPinnedSummary(String(turn.text || "")))
-                .map(turn => String(turn.text).trim());
-            pending = {
-                pinnedOlderRounds,
-                pinnedMemoryTexts,
-                promptId: id,
-                snapshot: snapshot.trim(),
-                olderRounds: split.olderRounds,
-                recentRounds: split.recentRounds,
-                totalRounds: split.totalRounds,
-                marker: task?.marker || null,
-                memoryMarker: task?.pinnedMarker || (task?.marker ?
-                    CompactionTask.memoryMarker(task.marker) : null),
-                legacy: Boolean(task?.legacy),
-                createdAt: Date.now()
-            };
-            PromptPanel.showCompactionReview(pending);
-            return pending;
-        }
-
         function planManualCleanup(keepRounds = Number(userSettings.keepRounds) || 8, turns = readTurns()) {
             const promptId = Branching.getCurrentPromptId();
             if (!promptId || promptId === "new_chat") {
@@ -461,49 +403,13 @@
             }
             const olderGroupIndices = chatIndices.slice(
                 0, Math.max(0, chatIndices.length - keepRounds));
-            const pinnedOlderRounds = archiveIndices;
-            const plan = {
-                manual: true,
-                promptId, snapshot: "", marker: null, memoryMarker: null,
-                totalRounds: regular.length, olderRounds: olderGroupIndices.length,
-                olderGroupIndices, recentRounds: keepRounds,
-                pinnedOlderRounds, pinnedMemoryTexts: [], legacy: false,
+            return {
+                promptId, totalRounds: regular.length, olderRounds: olderGroupIndices.length,
+                olderGroupIndices, recentRounds: keepRounds, pinnedOlderRounds: archiveIndices,
                 // UI may virtualize or reorder chat nodes; never delete a
                 // stale selection after the page has changed.
                 domIds: turns.map(turnKey)
             };
-            return plan;
-        }
-
-        async function manualCleanup() {
-            if (deleting) return;
-            // This path is independent of compression / task markers.
-            // A user may clear old history without producing any summary.
-            return commit({ manual: true, prepareHistory: true,
-                promptId: Branching.getCurrentPromptId(), recentRounds: Number(userSettings.keepRounds) || 8 });
-        }
-
-        async function verifyPersistedSummary(plan) {
-            const capture = await fetchResolvedPromptThread(plan.promptId);
-            if (!capture?.entries?.length) throw new Error("未能读取最新会话，停止删除");
-            const turns = extractResolvedTurns(capture.entries);
-            assertSupportedEntries(capture.entries, turns);
-            const users = turns.filter(turn => turn.role === "user");
-            if (users.length < plan.totalRounds + 1) {
-                throw new Error("会话轮数与生成摘要前不一致，请刷新后重新生成摘要");
-            }
-            const latest = findSavedSummary(turns, plan.promptId);
-            if (latest.marker !== plan.marker ||
-                latest.keepRounds !== plan.recentRounds ||
-                latest.snapshot.trim() !== plan.snapshot.trim() ) {
-                throw new Error("Google 端摘要或保留轮数与预览不一致，拒绝删除");
-            }
-            const previous = turns.slice(0, latest.lastUserIndex);
-            const split = RoundSplitter.partition(previous, plan.recentRounds);
-            if (split.totalRounds !== plan.totalRounds || split.olderRounds !== plan.olderRounds) {
-                throw new Error("原聊天已经变化，请重新读取摘要再清理");
-            }
-            return { capture, turns };
         }
 
         function preflightDom(plan) {
@@ -514,15 +420,13 @@
             // Google can serialize a turn differently than it renders it.
             const regular = groups.filter(group =>
                 group.kind !== "memory" && group.kind !== "opaque");
-            const dialogueIndices = regular.flatMap((group, index) =>
-                isArchiveGroup(group) ? [] : [index]);
-            const actual = plan.manual ? regular.length : dialogueIndices.length;
+            const actual = regular.length;
             if (actual !== plan.totalRounds) {
                 throw new Error("网页历史轮次已改变（检测到 " +
                     actual + "，预期 " + plan.totalRounds + "），请重新操作");
             }
-            if (plan.manual && (turns.length !== plan.domIds.length ||
-                turns.some((turn, index) => turnKey(turn) !== plan.domIds[index]))) {
+            if (turns.length !== plan.domIds.length ||
+                turns.some((turn, index) => turnKey(turn) !== plan.domIds[index])) {
                 throw new Error("网页聊天节点在准备期间发生变化，请重新点击清理");
             }
             const getRole = turn => normalizeType(turn);
@@ -538,22 +442,10 @@
                     throw new Error("历史压缩记忆与网页消息位置不一致，拒绝删除");
                 }
             }
-            if (plan.marker && plan.memoryMarker) {
-                const latest = regular[regular.length - 1];
-                if (!latest || !isArchiveRequest(latest.turns[0]) ||
-                    !(latest.turns[0][scanned] ? latest.turns[0].request :
-                        String(latest.turns[0].textContent || "").includes(plan.marker)) ||
-                    !latest.turns.some(turn => getRole(turn) === "model" &&
-                        (turn[scanned] ? turn.memory : String(turn.textContent || "").includes(plan.memoryMarker)))) {
-                    throw new Error("最新摘要的永久记忆标识缺失，已拒绝任何删除");
-                }
-            }
-
             const targetTurns = [];
             const targetRounds = new Map();
             const ignoredOldThoughts = new Set();
-            const olderIndices = plan.manual ? plan.olderGroupIndices :
-                dialogueIndices.slice(0, Math.max(0, dialogueIndices.length - plan.recentRounds));
+            const olderIndices = plan.olderGroupIndices;
             if (olderIndices.length !== plan.olderRounds) {
                 throw new Error("普通对话与压缩记录的轮次边界不一致，已停止删除");
             }
@@ -594,7 +486,7 @@
                 throw new Error("保护内容与删除范围发生冲突");
             }
             if (!targetTurns.length && skippedRounds) {
-                throw new Error(skippedRounds + " 轮旧历史均缺少可确认的消息菜单，未删除。请点「检查会话」");
+                throw new Error(skippedRounds + " 轮旧历史均缺少可确认的消息菜单，未删除。请等页面加载完成后重试。");
             }
             const deletedUserCount = targetTurns.filter(turn => getRole(turn) === "user").length;
             const deletedOldRounds = olderIndices.filter(i => !pinned.has(i)).length - skippedRounds;
@@ -661,7 +553,6 @@
                 const node = liveTurn(id);
                 if (!node) return false; // An earlier step may have removed it.
                 const original = originals.get(id);
-                if (node !== original.turn) return true;
                 if (isPlaceholder(node)) return false;
                 return normalizeType(node) !== original.role || isArchiveRequest(node) || isProtectedTurn(node);
             });
@@ -682,20 +573,30 @@
             let last = -1;
             for (const turn of turns) {
                 const original = originals.get(turnKey(turn));
-                if (original?.turn !== turn || original.index <= last) return false;
+                if (!original || original.index <= last) return false;
                 last = original.index;
             }
             return true;
         }
 
-        async function deleteOne(id, originals, round) {
-            const turn = liveTurn(id);
-            if (!turn || !turn.isConnected) {
+        async function deleteOne(id, originals, round, promptId) {
+            // Auto-scroll can leave a rendered message without its hover menu.
+            // Bring that same ID back, then reacquire the live controls once.
+            let turn = await loadTurn(id, promptId, originals.get(id).index);
+            if (!nativeTrigger(turn)) {
+                turn.scrollIntoView?.({ block: "center", behavior: "instant" });
+                await revealMenus([turn]);
+                turn = await loadTurn(id, promptId, originals.get(id).index);
+            }
+            checkSession(promptId);
+            if (!turn.isConnected) {
                 return { deleted: false, reason: "目标消息已不在页面" };
             }
             const type = normalizeType(turn);
             if (isPlaceholder(turn)) return { deleted: false, reason: "原文未加载，无法核对 sujiu" };
-            if (type === "unknown") return { deleted: false, reason: "消息类型不明确" };
+            if (type === "unknown" || type !== originals.get(id).role) {
+                return { deleted: false, reason: "消息类型不明确或已改变" };
+            }
             if (isArchiveRequest(turn)) return { deleted: false, reason: "保留摘要指令" };
             if (isProtectedTurn(turn)) {
                 return { deleted: false, reason: "消息包含 sujiu 保护标记" };
@@ -712,14 +613,8 @@
             if (type === "user" && hasFollowingReply(liveTurns, turn)) {
                 return { deleted: false, reason: "输入后仍有记录，避免连带删除" };
             }
-            const promptId = Branching.getCurrentPromptId();
-            let button = nativeTrigger(turn);
-            if (!button) {
-                await revealMenus([turn]);
-                button = nativeTrigger(turn);
-            }
-            if (!button || !turn.isConnected || liveTurn(id) !== turn ||
-                Branching.getCurrentPromptId() !== promptId) {
+            const button = nativeTrigger(turn);
+            if (!button || liveTurn(id) !== turn) {
                 return { deleted: false, reason: "没有独立删除菜单" };
             }
             button.click();
@@ -740,7 +635,12 @@
             }
             item.click();
             for (let i = 0; i < 100; i++) {
-                if (!liveTurn(id)) return { deleted: true };
+                checkSession(promptId);
+                if (!liveTurn(id)) {
+                    // A transient gap during a redraw is not a successful deletion.
+                    await sleep(50);
+                    if (!liveTurn(id)) return { deleted: true };
+                }
                 await sleep(100);
             }
             return { deleted: false, reason: "原生删除后消息尚未消失" };
@@ -761,89 +661,80 @@
             return false;
         }
 
-        async function commit(selectedPlan = null) {
-            if (deleting) {
-                PromptPanel.status("已有清理操作正在进行");
-                return;
-            }
-            const plan = selectedPlan || pending;
-            if (!plan) throw new Error("请先读取摘要或使用「清理旧历史」");
-            if (!plan.promptId || plan.promptId === "new_chat") throw new Error("请先保存当前聊天");
-            // Acquire before *any* asynchronous preflight. All failures,
-            // cancelled confirmations, and unknown tool records release it.
+        async function manualCleanup() {
+            if (deleting) return;
+            const promptId = Branching.getCurrentPromptId();
+            if (!promptId || promptId === "new_chat") throw new Error("请先保存当前聊天");
+            const keepRounds = Number(userSettings.keepRounds) || 8;
+            // Lock both actions before the first asynchronous read.
             deleting = true;
             state.branchInProgress = true;
             try {
-                await cleanHistory(plan);
+                await cleanHistory(promptId, keepRounds);
             } finally {
                 deleting = false;
                 state.branchInProgress = false;
             }
         }
 
-        async function cleanHistory(plan) {
-            checkSession(plan.promptId);
-            if (!plan.manual) await verifyPersistedSummary(plan);
+        async function cleanHistory(promptId, keepRounds) {
             // A cloud snapshot is useful for post-delete diagnostics, but
             // cannot be required for deletion: Google may render different
             // archive markers or omit tool/error entries in its saved form.
             // Native deletion targets are selected and protected in the DOM.
             let savedInventory = null;
             try {
-                savedInventory = await readSavedArchiveInventory(plan.promptId);
+                savedInventory = await readSavedArchiveInventory(promptId);
             } catch (error) {
                 log.ui("Cloud archive baseline unavailable; continuing with " +
                     "native DOM protections", String(error?.message || error));
             }
-            if (Branching.getCurrentPromptId() !== plan.promptId) throw new Error("会话已切换");
-            const records = await scanTurns(plan);
-            checkSession(plan.promptId);
-            if (plan.prepareHistory) plan = planManualCleanup(plan.recentRounds, records || readTurns());
-            if (records) plan = { ...plan, records };
-            const preview = preflightDom(plan);
-            const originals = new Map((records || readTurns()).map((turn, index) =>
-                [turnKey(turn), { turn: turn[scanned] ? turn.node : turn, index,
-                    role: normalizeType(turn) }]));
+            checkSession(promptId);
+            const records = await scanTurns(promptId);
+            checkSession(promptId);
+            const plan = planManualCleanup(keepRounds, records);
+            const preview = preflightDom({ ...plan, records });
+            const originals = new Map(records.map(({id, role}, index) => [id, {index, role}]));
             if (!confirmHistoryCleanup(plan, preview)) return;
-            checkSession(plan.promptId);
+            checkSession(promptId);
             const restore = rememberPosition(readTurns()[0]);
             let processed = 0;
+            let removedTogether = 0;
             const saveBaseline = SaveMonitor.attempts;
             let lastDeletionStartedAt = 0;
             try {
-                const protectedSet = new Set(preview.protectedIds);
                 let skipped = 0;
                 let firstReason = "";
                 let failedRound = null;
+                let lastDeletedRound = null;
                 for (const id of preview.targetIds) {
                     const round = preview.targetRounds.get(id);
                     if (failedRound === round) {
                         skipped++;
                         continue;
                     }
-                    if (Branching.getCurrentPromptId() !== plan.promptId) {
-                        throw new Error("清理过程中会话已经切换");
-                    }
-                    const original = originals.get(id);
-                    const current = liveTurn(id);
-                    if (current && original?.turn === current && isPlaceholder(current)) {
-                        await loadTurn(current, id, plan.promptId, original.index);
-                    }
-                    checkSession(plan.promptId);
-                    if (current && (original?.turn !== current || liveTurn(id) !== current ||
-                        normalizeType(current) !== original.role)) {
-                        throw new Error("消息节点或类型发生变化，已停止清理");
+                    checkSession(promptId);
+                    // A native reply deletion can remove its own activity too.
+                    // Only skip an absent sibling of the last confirmed deletion.
+                    if (lastDeletedRound === round && !liveTurn(id)) {
+                        await sleep(100);
+                        checkSession(promptId);
+                        if (!liveTurn(id)) {
+                            removedTogether++;
+                            continue;
+                        }
                     }
                     const attemptStartedAt = Date.now();
                     let result;
                     try {
-                        result = await deleteOne(id, originals, round);
+                        result = await deleteOne(id, originals, round, promptId);
                     } catch (error) {
                         result = { deleted: false,
                             reason: String(error?.message || error) };
                     }
                     if (result?.halt) throw new Error(result.reason);
                     if (result?.deleted) {
+                        lastDeletedRound = round;
                         processed++;
                         lastDeletionStartedAt = attemptStartedAt;
                     } else {
@@ -853,13 +744,8 @@
                         log.ui("Skipping undeletable native turn",
                             result?.reason || "unknown");
                     }
-                    // Stop on any unexpected cascade into a protected round.
-                    for (const protectedId of protectedSet) {
-                        if (liveTurn(protectedId) !== originals.get(protectedId)?.turn) {
-                            throw new Error("受保护消息已消失或被替换，已停止清理，请核对摘要");
-                        }
-                    }
-                    PromptPanel.status("批量清理中：" + processed + " 条已删除，" +
+                    await waitForProtectedTurns(preview.protectedIds, promptId);
+                    PromptPanel.status("批量清理中：" + (processed + removedTogether) + " 条已删除，" +
                         skipped + " 条跳过，共 " + preview.items + " 条目标");
                 }
                 // The old per-turn path never invoked Save explicitly.
@@ -869,11 +755,6 @@
                     PromptPanel.status("没有成功删除的消息，跳过 " + skipped +
                         " 项。首个原因：" + firstReason);
                     return;
-                }
-                // A changed transcript invalidates any previously staged deletion plan.
-                if (pending) {
-                    pending = null;
-                    PromptPanel.showCompactionReview(null);
                 }
                 PromptPanel.status("批量删除完成，等待 Google 原生自动保存请求结束……");
                 const autosave = await SaveMonitor.waitForNativeSave(saveBaseline, lastDeletionStartedAt);
@@ -893,7 +774,7 @@
                 let verificationNotice = "";
                 if (savedInventory) {
                     try {
-                        const afterInventory = await readSavedArchiveInventory(plan.promptId);
+                        const afterInventory = await readSavedArchiveInventory(promptId);
                         try {
                             verifyArchiveInventory(savedInventory, afterInventory);
                         } catch (error) {
@@ -904,57 +785,31 @@
                         verificationNotice = " 未能重新读取云端记录，请刷新核对。";
                     }
                 }
-                PromptPanel.status("已清理 " + processed + " 条，Google 自动保存已响应。" +
+                PromptPanel.status("已清理 " + (processed + removedTogether) + " 条，Google 自动保存已响应。" +
                     (preview.skippedRounds ? "另有 " + preview.skippedRounds + " 轮缺少菜单，整轮保留。" : "") +
                     (skipped ? " 已跳过 " + skipped + " 条。首个原因：" + firstReason : "") +
                     verificationNotice);
             } catch (error) {
-                PromptPanel.status("批量清理处理了 " + processed + "/" + preview.items +
+                PromptPanel.status("批量清理处理了 " + (processed + removedTogether) + "/" + preview.items +
                     " 个页面消息后停止：" + String(error?.message || error) +
                     "。请刷新检查服务器实际状态");
                 throw error;
             } finally {
-                if (restore && Branching.getCurrentPromptId() === plan.promptId) restore();
+                if (restore && Branching.getCurrentPromptId() === promptId) restore();
             }
         }
 
-        function inspectCleanup(records = null) {
-            const turns = records || [...document.querySelectorAll("ms-chat-turn")].map(t => describeTurn(t));
-            const counts = { user: 0, model: 0, thought: 0, toolTrace: 0, unknown: 0 };
-            let menus = 0, thoughtMenus = 0, activities = 0, marked = 0, placeholders = 0, mixed = 0;
-            const missing = { user: 0, model: 0 };
-            for (const turn of turns) {
-                const { role, trace, menu, unloaded } = turn;
-                if (trace) activities++;
-                if (unloaded) { placeholders++; continue; }
-                if (trace && !isTrace(role)) mixed++;
-                if (role !== "unknown" || !trace) counts[role]++;
-                if (turn.protected) marked++;
-                if (menu) {
-                    menus++;
-                    if (isTrace(role)) thoughtMenus++;
-                } else if (role === "user" || role === "model") missing[role]++;
+        async function waitForProtectedTurns(ids, promptId) {
+            for (let attempt = 0; attempt < 20; attempt++) {
+                checkSession(promptId);
+                if (ids.every(id => liveTurn(id))) return;
+                await sleep(50);
             }
-            return "页面消息 " + turns.length + "，输入 " + counts.user + "，回复 " + counts.model +
-                "，独立思考 " + counts.thought + "，其他 " + counts.unknown +
-                "。活动块 " + activities + "，含工具活动 " + counts.toolTrace + "，含正文或类型不明 " + mixed +
-                "，消息菜单 " + menus + "，活动菜单 " + thoughtMenus +
-                "，sujiu 保护 " + marked + "。缺菜单的输入 " + missing.user + "，回复 " + missing.model +
-                "，未加载原文 " + placeholders + "。仅检查当前页面，未操作菜单。";
-        }
-
-        function cancel() {
-            if (deleting) return;
-            pending = null;
-            PromptPanel.showCompactionReview(null);
-            PromptPanel.status("已收起预览，摘要仍在当前聊天中。");
+            throw new Error("受保护消息未能重新加载，已停止清理，请核对摘要");
         }
 
         return Object.freeze({
-            stage, commit, manualCleanup, planManualCleanup,
-            inspectCleanup, inspectAll, stopScan, cancel,
-            collectGroups, preflightDom, archiveInventory,
-            verifyArchiveInventory,
-            get pending() { return pending; }
+            manualCleanup, stopScan, planManualCleanup, collectGroups, preflightDom,
+            archiveInventory, verifyArchiveInventory
         });
     })();

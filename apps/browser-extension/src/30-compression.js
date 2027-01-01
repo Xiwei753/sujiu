@@ -4,10 +4,6 @@
                 PromptPanel.status("正在生成摘要或清理历史，请稍候。");
                 return;
             }
-            if (InPlaceCompaction.pending) {
-                PromptPanel.status("请先收起上一次的摘要预览");
-                return;
-            }
             const textarea = UI.findInput();
             if (!textarea) {
                 PromptPanel.status("未找到聊天输入框。");
@@ -24,12 +20,10 @@
             }
             const task = CompactionTask.create(promptId, Number(userSettings.keepRounds) || 8);
             const prompt = CompactionTask.compose(getCompressPrompt(), task);
-            CompactionTask.save(task);
+            state.activeCompressionTask = task;
             Compression.prepareRunContext();
             state.activeCompressionPrompt = prompt;
             state.activeCompressionSnippet = deriveSnippet(getCompressPrompt());
-            state.activeCompressionMarker = task.marker;
-            state.activeCompressionKeepRounds = task.keepRounds;
             state.compressionInProgress = true;
             state.compressionRequestPending = true;
             state.compressionResponsePending = false;
@@ -111,7 +105,7 @@
             try {
                 snapshot = extractStateSnapshot(data);
             } catch (error) {
-                PromptPanel.status("读取摘要响应失败，插件操作状态已重置：" +
+                PromptPanel.status("解析模型回复失败，请在聊天中核对摘要。" +
                     String(error?.message || error));
                 Compression.finalizeRun();
                 return;
@@ -122,7 +116,7 @@
                 return;
             }
             log.net("Summary response completed; ready for manual review", { length: snapshot.length });
-            PromptPanel.status("AI Studio 已返回摘要。请先确认模型已经完成，再点击「读取摘要」核对并准备清理。");
+            PromptPanel.status("请在当前对话中核对摘要，确认内容完整后再清理旧历史。");
             Compression.finalizeRun();
         },
 
@@ -132,28 +126,14 @@
                 return;
             }
             Compression.finalizeRun();
-            PromptPanel.status("已停止插件监听，AI Studio 正在生成的内容不会被中断；完成后可以手动读取摘要。");
-        },
-
-        async recover() {
-            if (state.branchInProgress) {
-                PromptPanel.status("正在清理旧消息，请先完成当前操作");
-                return;
-            }
-            try {
-                PromptPanel.status("正在从当前会话重新读取已保存的摘要……");
-                await recoverLatestCompletedSummary();
-                Compression.finalizeRun();
-            } catch (error) {
-                PromptPanel.status("尚未取得可用于清理的完整摘要：" + String(error?.message || error));
-                log.ui("Manual summary recovery failed", String(error?.message || error));
-            }
+            PromptPanel.status("已停止监听，AI Studio 会继续生成。");
         },
 
         finalizeRun() {
             state.compressionRequestPending = false;
             state.compressionResponsePending = false;
             state.compressionInProgress = false;
+            state.activeCompressionTask = null;
             state.historyCapturePending = false;
             UI.setButtonLoading(false);
             PromptPanel.setTracking?.(false);
@@ -161,7 +141,7 @@
 
         isCompressionPrompt(bodyText) {
             if (typeof bodyText !== "string") return false;
-            if (state.activeCompressionMarker && bodyText.includes(state.activeCompressionMarker)) return true;
+            if (state.activeCompressionTask && bodyText.includes(state.activeCompressionTask.marker)) return true;
             const snippet = state.activeCompressionSnippet || deriveSnippet(getCompressPrompt());
             if (!snippet) {
                 return bodyText.includes(Config.PROMPTS.SNIPPET);
@@ -205,7 +185,6 @@
         log.ui("Compression request: single native Run click");
         PromptPanel.status("已点击运行一次，等待 AI Studio 接收请求；不会自动再次点击");
         // Keep the capture handlers active for as long as the model needs.
-        // Recovery is a separate user-initiated step, so no timeout or retry.
         return true;
     }
 

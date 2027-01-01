@@ -16,7 +16,6 @@ function mockTurn(id, type) {
   };
 }
 function context(turns, overrides = {}) {
-  let preview;
   let confirmationCalls = 0;
   const statuses = [];
   const ctx = {
@@ -24,18 +23,15 @@ function context(turns, overrides = {}) {
       querySelectorAll: selector => selector === "ms-chat-turn" ? turns : [],
       getElementById: id => turns.find(turn => turn.id === id) || null
     },
-    Branching: { getCurrentPromptId() { return "chat-test"; } },
+    Branching: { getCurrentPromptId: overrides.getPromptId || (() => "chat-test") },
     CompactionTask: {
-      isPinnedSummary: text => /\[\[SUJIU_MEMORY_V1:/.test(text),
       isProtectedMessage: text => String(text).toLowerCase().includes("sujiu"),
-      memoryMarker: marker => marker.replace("SCOPE_V2", "MEMORY_V1"),
       getMemoryMarkers: text => [...String(text).matchAll(/\[\[SUJIU_MEMORY_V1:[a-z0-9-]{8,80}\]\]/gi)]
         .map(match => match[0])
     },
     log: { ui() {}, net() {} },
     SaveMonitor: overrides.SaveMonitor || { attempts: 0, latest: null },
     PromptPanel: {
-      showCompactionReview(p) { preview = p; },
       status(message) { statuses.push(String(message)); }
     },
     state: { branchInProgress: false },
@@ -59,7 +55,6 @@ function context(turns, overrides = {}) {
   ctx.RoundSplitter = vm.runInNewContext(roundsSource + "\nRoundSplitter", {});
   const compactor = vm.runInNewContext(source + "\nInPlaceCompaction", ctx);
   return { compactor, state: ctx.state, settings: ctx.userSettings,
-    get preview() { return preview; },
     get statuses() { return statuses; },
     get confirmationCalls() { return confirmationCalls; }
   };
@@ -74,11 +69,8 @@ test("keeps the newest exchange and snapshot while selecting old thoughts for de
   turns[5].textContent = marker;
   turns[6].textContent = "[[SUJIU_MEMORY_V1:12345678-0000]] Remember these events";
   const x = context(turns);
-  const stage = x.compactor.stage("Remember these events", {
-    totalRounds: 2, olderRounds: 1, recentRounds: 1
-  }, { marker });
-  assert.equal(x.preview.snapshot, "Remember these events");
-  const selection = x.compactor.preflightDom(stage);
+  const plan = x.compactor.planManualCleanup(1);
+  const selection = x.compactor.preflightDom(plan);
   assert.deepEqual(Array.from(selection.targetIds), ["m1", "t1", "u1"]);
   assert.equal(selection.groups, 3)
   assert.ok(selection.protectedIds.includes("summary-model"));
@@ -97,13 +89,13 @@ test("unknown and incomplete messages can be preserved without blocking cleanup"
   assert.doesNotThrow(() => x.compactor.collectGroups([mockTurn("u", "user"),mockTurn("x", "other")]));
   assert.doesNotThrow(() => x.compactor.collectGroups([mockTurn("u", "user")]));
 });
-test("cancel clears staged deletion without mutating chat history", () => {
-  const x = context([]);
-  x.compactor.stage("snapshot", { totalRounds: 12, olderRounds: 4, recentRounds: 8 });
-  x.compactor.cancel();
-  assert.equal(x.compactor.pending, null);
-  assert.equal(x.preview, null);
-  assert.equal(x.confirmationCalls, 0);
+test("cancelling the native history confirmation preserves all messages", async () => {
+  const x = longChat({ count: 6, confirmResult: false });
+  await x.compactor.manualCleanup();
+  assert.equal(x.turns.length, 18);
+  assert.deepEqual(x.actions, []);
+  assert.equal(x.prompts.length, 1);
+  assert.equal(x.state.branchInProgress, false);
 });
 
 test("recognizes AI Studio user and model turns without invented data-turn-type attributes", () => {
@@ -128,14 +120,6 @@ test("recognizes AI Studio user and model turns without invented data-turn-type 
 });
 
 test("previously compressed summary rounds are pinned and never enter the deletion list", () => {
-  const older = [
-    {role: "user", text: "very old"},
-    {role: "model", text: "old response"},
-    {role: "user", text: "summarize"},
-    {role: "model", text: "[[SUJIU_MEMORY_V1:12345678-1234]] Archived memory"},
-    {role: "user", text: "more old"},
-    {role: "model", text: "another response"}
-  ];
   const turns = [
     mockTurn("u1", "user"), mockTurn("m1", "model"),
     mockTurn("u2", "user"), mockTurn("m2", "model"),
@@ -147,10 +131,7 @@ test("previously compressed summary rounds are pinned and never enter the deleti
   turns[9].textContent = "[[SUJIU_MEMORY_V1:87654321-abcd]] New memory";
   turns[3].textContent = "[[SUJIU_MEMORY_V1:12345678-1234]] Archived memory";
   const x = context(turns);
-  const plan = x.compactor.stage("[[SUJIU_MEMORY_V1:87654321-abc]] New memory", {
-    older, totalRounds: 3, olderRounds: 2, recentRounds: 1
-  }, { marker: "[[SUJIU_SCOPE_V2:87654321-abcd]]" });
-  assert.deepEqual(Array.from(plan.pinnedOlderRounds), []);
+  const plan = x.compactor.planManualCleanup(1);
   const selection = x.compactor.preflightDom(plan);
   assert.deepEqual(Array.from(selection.targetIds), ["m1", "u1", "m3", "u3"]);
   assert.equal(selection.protectedSummaryCount, 2);
@@ -184,11 +165,7 @@ test("paired temporary task waits for independently safe removal, with its entir
     turn("memory", "model", pinned + " persistent summary")
   ];
   const x = context(turns);
-  const plan = x.compactor.stage(pinned + " persistent summary", {
-    older: [{role:"user",text:"old"}, {role:"model",text:"old model"}],
-    totalRounds: 2, olderRounds: 1, recentRounds: 1
-  }, { marker });
-  assert.equal(plan.memoryMarker, pinned);
+  const plan = x.compactor.planManualCleanup(1);
   const preview = x.compactor.preflightDom(plan);
   assert.deepEqual(Array.from(preview.targetIds), ["m1", "u1"]);
   assert.ok(preview.protectedIds.includes("tool"), "native deletion of a paired task may destroy model output");
@@ -209,9 +186,7 @@ test("an embedded thought without an independent menu stays protected", () => {
   turns[6].textContent = pinned;
   turns[5].querySelector = () => null;
   const x = context(turns);
-  const plan = x.compactor.stage(pinned, {
-    older: [], totalRounds: 2, olderRounds: 1, recentRounds: 1
-  }, { marker });
+  const plan = x.compactor.planManualCleanup(1);
   const preview = x.compactor.preflightDom(plan);
   assert.ok(!preview.targetIds.includes("thought"));
   assert.ok(preview.protectedIds.includes("memory"));
@@ -219,11 +194,6 @@ test("an embedded thought without an independent menu stays protected", () => {
 
 test("standalone pinned memories survive future compression without protecting unrelated old rounds", () => {
   const pinned = "[[SUJIU_MEMORY_V1:12345678-abcd]]";
-  const older = [
-    {role:"user", text:"first"}, {role:"model", text:"first reply"},
-    {role:"model", text:pinned + " old archive"},
-    {role:"user", text:"second"}, {role:"model", text:"second reply"}
-  ];
   const turns = [
     mockTurn("u1","user"), mockTurn("m1","model"),
     mockTurn("memory-old","model"),
@@ -235,11 +205,7 @@ test("standalone pinned memories survive future compression without protecting u
   turns[8].textContent = "[[SUJIU_MEMORY_V1:87654321-abcd]] New memory";
   turns[2].textContent = pinned + " old archive";
   const x = context(turns);
-  const plan = x.compactor.stage("New model summary", {
-    older, totalRounds:3, olderRounds:2, recentRounds:1
-  }, { marker:"[[SUJIU_SCOPE_V2:87654321-abcd]]" });
-  assert.deepEqual(Array.from(plan.pinnedOlderRounds), []);
-  assert.deepEqual(Array.from(plan.pinnedMemoryTexts), [pinned + " old archive"]);
+  const plan = x.compactor.planManualCleanup(1);
   const selection = x.compactor.preflightDom(plan);
   assert.deepEqual(Array.from(selection.targetIds), ["m1", "u1", "m2", "u2"]);
   assert.ok(!selection.protectedIds.includes("u1"), "unmarked preceding user is not protected");
@@ -257,9 +223,6 @@ test("manual cleanup can target old complete rounds without any generated summar
   ];
   const x = context(turns);
   const plan = x.compactor.planManualCleanup(1);
-  assert.equal(plan.manual, true);
-  assert.equal(plan.marker, null);
-  assert.equal(plan.memoryMarker, null);
   assert.equal(plan.totalRounds, 3);
   assert.equal(plan.olderRounds, 2);
   const preview = x.compactor.preflightDom(plan);
@@ -296,10 +259,10 @@ test("manual plan becomes invalid if chat DOM changes before deletion starts", (
 });
 
 test("manual cleanup path skips generated-summary verification, but still requires confirmation", () => {
-  const code = source.slice(source.indexOf("async function commit("), source.indexOf("function cancel()"));
-  assert.match(code, /if \(!plan\.manual\) await verifyPersistedSummary\(plan\)/);
+  const code = source.slice(source.indexOf("async function manualCleanup("), source.indexOf("async function waitForProtectedTurns("));
+  assert.match(code, /await scanTurns\(promptId\)/);
   assert.match(code, /if \(!confirmHistoryCleanup\(plan, preview\)\) return/);
-  assert.match(code, /const preview = preflightDom\(plan\)/);
+  assert.match(code, /const preview = preflightDom\(\{ \.\.\.plan, records \}\)/);
   assert.match(source, /async function manualCleanup\(\)/);
 });
 
@@ -396,12 +359,7 @@ test("a new compression keeps old unmarked summaries and the newest result", () 
   turns[8].textContent = marker;
   turns[10].textContent = latestMemory + " Latest scene";
   const x = context(turns);
-  const plan = x.compactor.stage(latestMemory + " Latest scene", {
-    older: [{role:"user",text:"u1"}, {role:"model",text:"m1"},
-            {role:"user",text:turns[2].textContent}, {role:"model",text:turns[3].textContent},
-            {role:"user",text:"u2"}, {role:"model",text:"m2"}],
-    totalRounds:3, olderRounds:2, recentRounds:1
-  }, { marker });
+  const plan = x.compactor.planManualCleanup(1);
   const preview = x.compactor.preflightDom(plan);
   assert.deepEqual(Array.from(preview.targetIds), ["m1","u1","m2","u2"]);
   assert.ok(preview.protectedIds.includes("old-summary"));
@@ -454,9 +412,7 @@ test("repeated compression excludes earlier archive requests when counting prote
   turns[8].textContent=last;
   turns[9].textContent="[[SUJIU_MEMORY_V1:12345678-9999]] Second memory";
   const x=context(turns);
-  const plan=x.compactor.stage(turns[9].textContent,{
-    totalRounds:3, olderRounds:1, recentRounds:2
-  },{marker:last});
+  const plan = x.compactor.planManualCleanup(2);
   const preview=x.compactor.preflightDom(plan);
   assert.deepEqual(Array.from(preview.targetIds),["m1","u1"]);
   for(const id of ["old-archive","u2","m2","u3","m3","new-archive"])
@@ -495,9 +451,7 @@ test("marked orphan memory remains protected but unmarked predecessor follows no
   turns[5].textContent = marker;
   turns[6].textContent = "[[SUJIU_MEMORY_V1:12345678-1111]] Updated story";
   const x=context(turns);
-  const plan=x.compactor.stage(turns[6].textContent,{
-    older:[], totalRounds:2, olderRounds:1, recentRounds:1
-  },{marker});
+  const plan = x.compactor.planManualCleanup(1);
   const preview=x.compactor.preflightDom(plan);
   assert.deepEqual(Array.from(preview.targetIds), ["m1","u1"]);
   for (const id of ["old-memory","u2","m2","latest-memory"]) {
@@ -576,24 +530,24 @@ test("unmarked text differences are not treated as loss of protected messages", 
 });
 
 test("autosave completion must be followed by cloud archive verification", () => {
-  const code = source.slice(source.indexOf("async function commit("),source.indexOf("function cancel()"));
-  assert.match(code,/savedInventory = await readSavedArchiveInventory\(\s*plan.promptId\)/);
-  assert.match(code,/preflightDom\(plan\)/);
-  assert.match(code,/const afterInventory = await readSavedArchiveInventory\(\s*plan.promptId\)/);
+  const code = source.slice(source.indexOf("async function manualCleanup("),source.indexOf("async function waitForProtectedTurns("));
+  assert.match(code,/savedInventory = await readSavedArchiveInventory\(\s*promptId\)/);
+  assert.match(code,/preflightDom\(\{ \.\.\.plan, records \}\)/);
+  assert.match(code,/const afterInventory = await readSavedArchiveInventory\(\s*promptId\)/);
   assert.match(code,/verifyArchiveInventory\(savedInventory, afterInventory\)/);
 });
 
 test("cloud preflight and DOM failures are covered by unconditional lock release", () => {
-  const body=source.slice(source.indexOf("async function commit("), source.indexOf("function cancel()"));
+  const body=source.slice(source.indexOf("async function manualCleanup("), source.indexOf("async function waitForProtectedTurns("));
   const acquire=body.indexOf("deleting = true;");
-  const call=body.indexOf("await cleanHistory(plan)");
+  const call=body.indexOf("await cleanHistory(promptId, keepRounds)");
   const release=body.lastIndexOf("deleting = false;");
   assert.ok(acquire >= 0 && acquire < call && release > call);
 });
 
 test("legacy dialogue cleanup still requires strict validation of cloud entries", () => {
-  const body=source.slice(source.indexOf("async function commit("),source.indexOf("function cancel()"));
-  assert.match(body,/plan.promptId/);
+  const body=source.slice(source.indexOf("async function manualCleanup("),source.indexOf("async function waitForProtectedTurns("));
+  assert.match(body,/promptId/);
   assert.match(source,/assertSupportedEntries\(capture.entries, turns\)/);
 });
 
@@ -609,7 +563,7 @@ test("cloud preflight failures do not block retries or leave the lock held", asy
 
 test("native deletion checks literal sujiu marker and rechecks live protection", () => {
   const code=source.slice(source.indexOf("async function deleteOne("),
-    source.indexOf("async function commit("));
+    source.indexOf("async function manualCleanup("));
   assert.match(code,/isProtectedTurn\(turn\)/);
   assert.match(code,/消息包含 sujiu 保护标记/);
 });
@@ -618,10 +572,10 @@ test("cloud-vs-DOM archive inventory mismatch is never a deletion gate", () => {
   const code=source.slice(source.indexOf("function preflightDom("),
     source.indexOf("async function findNativeDeleteItem("));
   assert.doesNotMatch(code,/verifyArchiveInventory\(/);
-  const commit=source.slice(source.indexOf("async function commit("),
-    source.indexOf("function cancel()"));
+  const commit=source.slice(source.indexOf("async function manualCleanup("),
+    source.indexOf("async function waitForProtectedTurns("));
   assert.match(commit,/let savedInventory = null/);
-  assert.match(commit,/const preview = preflightDom\(plan\)/);
+  assert.match(commit,/const preview = preflightDom\(\{ \.\.\.plan, records \}\)/);
   assert.match(commit,/let verificationNotice = ""/);
 });
 
@@ -833,7 +787,7 @@ test("explicitly marked model archives survive even with intervening thought chu
 
 test("native deletion checks marker instead of inferring protection from position", () => {
   const code=source.slice(source.indexOf("async function deleteOne("),
-    source.indexOf("async function commit("));
+    source.indexOf("async function manualCleanup("));
   assert.match(code,/isProtectedTurn\(turn\)/);
   assert.doesNotMatch(code,/previous !== "user"/);
 });
@@ -960,8 +914,7 @@ test("new role attributes, collapsed thinking and overflow controls outside the 
   assert.deepEqual(Array.from(c.preflightDom(c.planManualCleanup(1)).targetIds),["m","t","u"]);
   turns[2].textContent = "private text SuJiU previous memory";
   assert.throws(()=>c.planManualCleanup(1), /没有需要清理/);
-  assert.match(c.inspectCleanup(), /活动菜单 1，sujiu 保护 1/);
-  assert.doesNotMatch(c.inspectCleanup(), /private text/);
+  assert.equal(c.inspectAll, undefined);
 });
 
 test("id-less turns must remain the same nodes and duplicate HTML IDs are refused", () => {
@@ -1128,7 +1081,7 @@ test("no confirmation or clicking when no complete old round has a usable menu",
   const x=context(turns);
   await assert.rejects(x.compactor.manualCleanup(),/均缺少可确认的消息菜单/);
   assert.equal(x.confirmationCalls,0);
-  assert.match(x.compactor.inspectCleanup(),/缺菜单的输入 0，回复 1/);
+  assert.equal(turns.length,4);
 });
 
 test("a virtualized thought host with no rendered content is never clicked", () => {
@@ -1137,12 +1090,12 @@ test("a virtualized thought host with no rendered content is never clicked", () 
   turn.querySelector=sel=>sel.includes(":empty") ? {nodeType:1} : one(sel);
   const {compactor:c}=context([turn]);
   assert.throws(()=>c.planManualCleanup(1), /没有需要清理/);
-  assert.match(c.inspectCleanup(),/未加载原文 1/);
+  assert.equal(c.inspectCleanup,undefined);
 });
 
 // A stable outer node for every message, but only eight sets of children.
 // Moving the viewport removes text AND the native menu from the old ones.
-function longChat({ count = 95, onScroll, onConfirm } = {}) {
+function longChat({ count = 95, onScroll, onConfirm, onDelete, getPromptId, confirmResult = true } = {}) {
   const turns = [], actions = [], prompts = [];
   const box = {scrollTop: 400, clientHeight: 100, scrollHeight: 2000};
   let active, scrolls = 0;
@@ -1152,6 +1105,7 @@ function longChat({ count = 95, onScroll, onConfirm } = {}) {
       actions.push(active.id);
       active.isConnected = false;
       turns.splice(turns.indexOf(active),1);
+      onDelete?.(turns, actions, remount);
     }
   }]};
   for (let i = 0; i < count; i++) {
@@ -1164,7 +1118,17 @@ function longChat({ count = 95, onScroll, onConfirm } = {}) {
   }
   const start = new Set(turns.slice(-12).filter(t=>t.id.startsWith("a")).concat(
     turns.filter(t=>t.id.startsWith("u")).slice(-3),turns.at(-1)));
-  for (const t of turns) {
+  function remount(i) {
+    const old = turns[i];
+    const t = old.id.startsWith("a") ? activityTurn(old.id, Number(old.id.slice(1)) % 2 ?
+      [{icons:["psychology"]},{icons:["search"]}] : [{icons:["psychology"]}]) :
+      mockTurn(old.id, old.id.startsWith("u") ? "user" : "model");
+    t.textContent = old.body;
+    old.isConnected = false;
+    turns[i] = t;
+    mount(t);
+  }
+  function mount(t) {
     t.visible = start.has(t);
     t.body = t.textContent;
     Object.defineProperty(t,"textContent",{get:()=>t.visible ? t.body : ""});
@@ -1188,7 +1152,8 @@ function longChat({ count = 95, onScroll, onConfirm } = {}) {
       onScroll?.(t,turns,scrolls);
     };
   }
-  const x = context(turns,{confirmResult:true,setTimeout: fn=>queueMicrotask(fn),
+  turns.forEach(mount);
+  const x = context(turns,{confirmResult,getPromptId,setTimeout: fn=>queueMicrotask(fn),
     onConfirm: prompt => { prompts.push(prompt); onConfirm?.(turns); },
     document:{
       scrollingElement:box,
@@ -1201,20 +1166,13 @@ function longChat({ count = 95, onScroll, onConfirm } = {}) {
 }
 
 test("285 slots, eight mounted menus: scan all without opening menus and restore the viewport", async () => {
-  const x=longChat();
-  const initial=x.compactor.inspectCleanup();
-  assert.match(initial,/独立思考 2，/);
-  assert.match(initial,/活动块 95，含工具活动 2/);
-  assert.match(initial,/消息菜单 8，活动菜单 4/);
-  assert.match(initial,/未加载原文 277/);
-  const report=await x.compactor.inspectAll();
-  assert.match(report,/页面消息 285，输入 95，回复 95，独立思考 48/);
-  assert.match(report,/活动块 95，含工具活动 47/);
-  assert.match(report,/消息菜单 285，活动菜单 95，sujiu 保护 1/);
-  assert.match(report,/未加载原文 0/);
+  const x=longChat({confirmResult:false});
+  assert.equal(x.turns.filter(t=>t.visible).length,8);
+  await x.compactor.manualCleanup();
   assert.equal(x.box.scrollTop,400);
   assert.deepEqual(x.actions,[]);
-  assert.deepEqual(x.prompts,[]);
+  assert.equal(x.prompts.length,1);
+  assert.match(x.prompts[0],/93 轮旧历史，共 279 条消息/);
   assert.ok(x.scrolls>1 && x.scrolls<95);
 });
 
@@ -1232,7 +1190,6 @@ test("cancel, reorder and never-loaded placeholders all stop before confirmation
   await assert.rejects(x.compactor.manualCleanup(),/停止扫描/);
   assert.equal(x.state.branchInProgress,false);
   assert.equal(x.box.scrollTop,400);
-  assert.match(await x.compactor.inspectAll(),/未加载原文 0/);
   const y=longChat({onScroll:(_t,turns,n)=>{if(n===1)turns.reverse();}});
   await assert.rejects(y.compactor.manualCleanup(),/变化/);
   const z=longChat({onScroll:t=>{t.visible=false;}});
@@ -1313,7 +1270,6 @@ test("multiple sujiu rounds survive two virtualized cleanups without consuming t
   reply(90).body = "SuJiu";
   input(94).body = "SUJIU";
   const saved = original.map(t => t.body);
-  assert.match(await x.compactor.inspectAll(), /sujiu 保护 11。/);
 
   for (const [keep, recent, deleted] of [[8, [85, 86, 87, 88, 89, 91, 92, 93], 77], [1, [93], 7]]) {
     x.settings.keepRounds = keep;
@@ -1341,4 +1297,71 @@ test("a fully protected conversation has no cleanup targets or confirmation", as
   assert.deepEqual(x.prompts, []);
   assert.deepEqual(x.actions, []);
   assert.equal(x.state.branchInProgress, false);
+});
+
+test("automatic scroll and same-ID remount after each native delete do not end the batch", async () => {
+  const x=longChat({count:12, onDelete(turns, actions, remount){
+    turns.forEach((_, i) => remount(i));
+    turns.slice(-4).forEach(t => t.visible = true);
+  }});
+  await x.compactor.manualCleanup();
+  assert.equal(x.actions.length,30);
+  assert.equal(new Set(x.actions).size,30);
+  assert.deepEqual(x.turns.map(t=>t.id),["u1","a1","m1","u11","a11","m11"]);
+  assert.equal(x.prompts.length,1);
+  assert.equal(x.box.scrollTop,400);
+});
+
+test("a transient missing protected node during an automatic jump is allowed to remount", async () => {
+  const x=longChat({count:8, onDelete(turns, actions, remount){
+    if (actions.length !== 1) return;
+    const last=turns.pop();
+    queueMicrotask(()=>queueMicrotask(()=>{ turns.push(last); remount(turns.length-1); }));
+  }});
+  await x.compactor.manualCleanup();
+  assert.equal(x.actions.length,18);
+  assert.equal(x.prompts.length,1);
+});
+
+test("permanent loss of a protected reply stops before the second native deletion", async () => {
+  const x=longChat({count:8, onDelete(turns){ turns.pop(); }});
+  await assert.rejects(x.compactor.manualCleanup(), /受保护消息/);
+  assert.deepEqual(x.actions,["m0"]);
+  assert.equal(x.state.branchInProgress,false);
+});
+
+test("native reply deletion can consume the activity and jump to the bottom", async () => {
+  const x = longChat({count:8, onDelete(turns, actions){
+    const last = actions.at(-1);
+    if (last.startsWith("m")) {
+      const idx = turns.findIndex(t => t.id === "a" + last.slice(1));
+      turns.splice(idx, 1)[0].isConnected = false;
+    }
+    turns.forEach((t,i) => t.visible = i >= turns.length - 3);
+  }});
+  await x.compactor.manualCleanup();
+  assert.equal(x.actions.length,12);
+  assert.ok(x.actions.every(id=>!id.startsWith("a")));
+  assert.deepEqual(x.turns.map(t=>t.id),["u1","a1","m1","u7","a7","m7"]);
+  assert.match(x.statuses.at(-1),/已清理 18 条/);
+});
+
+test("switching chats during auto-scroll never resumes deletion in the new chat", async () => {
+  let promptId = "first";
+  const x = longChat({count:8, getPromptId:()=>promptId, onDelete(){promptId="second";}});
+  await assert.rejects(x.compactor.manualCleanup(), /会话已切换/);
+  assert.deepEqual(x.actions,["m0"]);
+  assert.equal(x.state.branchInProgress, false);
+});
+
+test("a new user marker on a redrawn round protects all its members", async () => {
+  const x = longChat({count:8, onDelete(turns, actions, remount){
+    if (actions.length !== 1) return;
+    const i = turns.findIndex(t => t.id === "u2");
+    remount(i);
+    turns[i].body = "now SuJiu";
+  }});
+  await x.compactor.manualCleanup();
+  assert.ok(x.actions.includes("m3"));
+  assert.ok(!x.actions.some(id => ["u2","a2","m2"].includes(id)));
 });

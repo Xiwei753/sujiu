@@ -61,7 +61,6 @@ h3 { font-size: 15px }
 p, #status { font-size: 13px; color: var(--muted) }
 .block { display: grid; gap: 10px; padding: 16px }
 .block + .block, details { border-top: 1px solid var(--line) }
-.line { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px }
 [data-action="cleanup-history"] { background: var(--paper); color: var(--danger); border-color: var(--line) }
 [data-action="close-panel"], [data-action="reset-prompt"] {
   padding: 4px 8px; background: transparent; color: var(--muted); font-size: 13px;
@@ -70,7 +69,6 @@ textarea, input[type="number"] { padding: 8px; border: 1px solid var(--line); ba
 input[type="number"] { width: 72px; min-height: 40px; text-align: center }
 input[type="checkbox"] { width: 18px; height: 18px; margin: 0; accent-color: var(--accent) }
 textarea { display: block; width: 100%; resize: vertical; min-height: 90px; line-height: 1.6 }
-#inplace-review { display: grid; gap: 10px }
 summary { padding: 14px 16px; color: var(--muted) }
 summary::marker { color: var(--accent) }
 details .block { padding-top: 0 }
@@ -83,6 +81,5 @@ footer button { width: 100%; background: var(--accent); color: var(--accent-ink)
 }
 @media (max-width: 350px) {
   .block { padding: 12px }
-  .line { gap: 6px }
   button { padding-inline: 6px }
 }

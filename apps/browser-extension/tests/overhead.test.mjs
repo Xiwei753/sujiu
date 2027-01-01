@@ -8,7 +8,7 @@ const network = await source("20-network"), toolbar = await source("60-native-ui
 const history = await source("40-history");
 function monitor(compressionInProgress=false) {
   const calls=[], events=[], saves=[], reads=[], headers=[];
-  const state = {compressionInProgress,activeCompressionMarker:"MARK",activeCompressionKeepRounds:1};
+  const state = {compressionInProgress,activeCompressionTask:{marker:"MARK",keepRounds:1,promptId:"test"}};
   const response = {status:200,clone(){
     reads.push("clone");
     return {status:200,async text(){reads.push("reply");return "answer";}};

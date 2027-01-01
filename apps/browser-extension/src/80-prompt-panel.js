@@ -6,18 +6,6 @@ const PromptPanel = (() => {
       root.querySelector('[data-role="reduce-visual-effects"]').checked = PerformanceTuning.enabled;
       root.querySelector('[data-role="summary-prompt"]').value = getCompressPrompt();
     }
-    function showCompactionReview(plan) {
-      const container = root?.getElementById("inplace-review");
-      if (!container) return;
-      container.hidden = !plan;
-      if (plan) {
-        root.querySelector('[data-role="snapshot-preview"]').value = CompactionTask.previewText(plan.snapshot);
-        status("已读取摘要，请核对内容。摘要保留在当前对话中。");
-        container.scrollIntoView?.({ block: "nearest" });
-      } else {
-        root.querySelector('[data-role="snapshot-preview"]').value = "";
-      }
-    }
     function status(message) {
       const el = root?.querySelector('[data-role="status"]');
       if (el) el.textContent = String(message);
@@ -71,7 +59,6 @@ const PromptPanel = (() => {
         return element;
       };
       const style = make("style", { text: PANEL_CSS });
-      const line = (...children) => make("div", { className: "line" }, children);
       const block = (...children) => make("div", { className: "block" }, children);
       const action = (text, name, hidden = false) =>
         make("button", { type: "button", "data-action": name, text, hidden });
@@ -80,13 +67,9 @@ const PromptPanel = (() => {
 
       const summary = block(
         make("h3", { text: "对话摘要" }),
-        hint("生成后，等模型回复完成再读取。原聊天会保留。"),
-        line(action("生成摘要", "compress"), action("读取摘要", "recover-summary")),
-        action("停止监听", "stop-tracking", true),
-        make("div", { id: "inplace-review", hidden: true }, [
-          role("snapshot-preview", "textarea", { "aria-label": "摘要正文", rows: "5", readonly: "readonly" }),
-          action("收起预览", "cancel-delete")
-        ])
+        hint("摘要会折叠在当前对话里，生成后不会自动清理历史。"),
+        action("生成摘要", "compress"),
+        action("停止监听", "stop-tracking", true)
       );
       const history = block(
         make("div", { className: "row" }, [
@@ -98,7 +81,7 @@ const PromptPanel = (() => {
           ])
         ]),
         hint("摘要和含 sujiu 的对话整轮保留。清理前会确认，删除后无法撤销。"),
-        line(action("检查会话", "inspect-cleanup"), action("清理旧历史", "cleanup-history"))
+        action("清理旧历史", "cleanup-history")
       );
       const settings = make("details", { id: "settings" }, [
         make("summary", { text: "摘要提示词与性能设置" }),
@@ -184,13 +167,8 @@ const PromptPanel = (() => {
           render();
           status("已恢复默认摘要提示词。");
         }
-        if (action === "recover-summary") await Compression.recover();
         if (action === "stop-tracking") Compression.stopTracking();
         if (action === "stop-scan") InPlaceCompaction.stopScan();
-        if (action === "inspect-cleanup") {
-          try { status(await InPlaceCompaction.inspectAll()); }
-          catch (error) { status("检查未完成：" + String(error?.message || error)); }
-        }
         if (action === "cleanup-history") {
           try { await InPlaceCompaction.manualCleanup(); }
           catch (error) {
@@ -199,7 +177,6 @@ const PromptPanel = (() => {
             console.warn("[Sujiu AI Studio] in-place deletion halted", reason);
           }
         }
-        if (action === "cancel-delete") InPlaceCompaction.cancel();
       });
       // Open once after a fresh install so users can confirm the tool panel
       // without having to find the small bottom-right launcher.
@@ -219,5 +196,5 @@ const PromptPanel = (() => {
       console.info("[Sujiu AI Studio] tool panel mounted");
       render();
     }
-    return { mount, status, scanProgress, setTracking, showCompactionReview };
+    return { mount, status, scanProgress, setTracking };
 })();
